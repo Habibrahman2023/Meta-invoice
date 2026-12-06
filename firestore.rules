@@ -1,0 +1,654 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidCurrency(val) {
+      return val in ['BDT', 'USD', 'EUR', 'GBP'];
+    }
+
+    function isValidTemplate(val) {
+      return val in ['classic', 'modern', 'executive'];
+    }
+
+    function isValidDocType(val) {
+      return val in ['invoice', 'estimate'];
+    }
+
+    function isValidStatus(val) {
+      return val in ['paid', 'unpaid', 'draft'];
+    }
+
+    function isValidStaffRole(val) {
+      return val in ['manager', 'staff'];
+    }
+
+    function isValidPresenceRole(val) {
+      return val in ['owner', 'manager', 'staff'];
+    }
+
+    function isValidDataScope(val) {
+      return val in ['all', 'own'];
+    }
+
+    function isValidStaffStatus(val) {
+      return val in ['active', 'disabled'];
+    }
+
+    // Master Gate: verify active staff membership synchronously against staffMembers
+    function hasActiveWorkspaceAccess(targetOwnerId) {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid))
+        && get(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid)).data.ownerId == targetOwnerId
+        && get(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid)).data.status == 'active'
+        && isValidId(get(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid)).data.staffId)
+        && exists(/databases/$(database)/documents/staffMembers/$(get(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid)).data.staffId))
+        && get(/databases/$(database)/documents/staffMembers/$(get(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid)).data.staffId)).data.ownerId == targetOwnerId
+        && get(/databases/$(database)/documents/staffMembers/$(get(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid)).data.staffId)).data.status == 'active'
+        && get(/databases/$(database)/documents/staffMembers/$(get(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid)).data.staffId)).data.staffUid == request.auth.uid;
+    }
+
+    function isWorkspaceOwner(targetOwnerId) {
+      return isVerifiedUser() && targetOwnerId == request.auth.uid;
+    }
+
+    function isWorkspaceMember(targetOwnerId) {
+      return isWorkspaceOwner(targetOwnerId) || hasActiveWorkspaceAccess(targetOwnerId);
+    }
+
+    function isWorkspaceManagerOrOwner(targetOwnerId) {
+      return isWorkspaceOwner(targetOwnerId)
+        || (
+          hasActiveWorkspaceAccess(targetOwnerId)
+          && get(/databases/$(database)/documents/staffMembers/$(get(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid)).data.staffId)).data.role == 'manager'
+        );
+    }
+
+    function staffHasAllDataScope(targetOwnerId) {
+      return hasActiveWorkspaceAccess(targetOwnerId)
+        && (
+          !('dataScope' in get(/databases/$(database)/documents/staffMembers/$(get(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid)).data.staffId)).data)
+          || get(/databases/$(database)/documents/staffMembers/$(get(/databases/$(database)/documents/workspaceAccess/$(request.auth.uid)).data.staffId)).data.dataScope == 'all'
+        );
+    }
+
+    function canAccessInvoiceDoc(invData) {
+      return isWorkspaceOwner(invData.userId)
+        || staffHasAllDataScope(invData.userId)
+        || (
+          hasActiveWorkspaceAccess(invData.userId)
+          && (
+            ('createdByEmail' in invData && invData.createdByEmail == request.auth.token.email.lower())
+            || ('createdByUid' in invData && invData.createdByUid == request.auth.uid)
+          )
+        );
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'name', 'mobileNumber', 'defaultCurrency', 'defaultTemplate',
+          'invoicePrefix', 'defaultTaxRate', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'name', 'email', 'mobileNumber', 'defaultCurrency', 'defaultTemplate',
+          'invoicePrefix', 'defaultTaxRate', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && (!('email' in data) || (data.email is string && data.email.size() <= 160))
+        && data.mobileNumber is string && data.mobileNumber.size() <= 30
+        && isValidCurrency(data.defaultCurrency)
+        && isValidTemplate(data.defaultTemplate)
+        && data.invoicePrefix is string && data.invoicePrefix.size() >= 1 && data.invoicePrefix.size() <= 20
+        && data.defaultTaxRate is number && data.defaultTaxRate >= 0 && data.defaultTaxRate <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStaffMember(data) {
+      return data.keys().hasAll([
+          'ownerId', 'ownerName', 'name', 'email', 'mobileNumber', 'role', 'status', 'staffUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'ownerName', 'name', 'email', 'mobileNumber', 'role', 'dataScope', 'status', 'staffUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 120
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.mobileNumber is string && data.mobileNumber.size() <= 30
+        && isValidStaffRole(data.role)
+        && (!('dataScope' in data) || isValidDataScope(data.dataScope))
+        && isValidStaffStatus(data.status)
+        && data.staffUid is string && data.staffUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceAccess(data, docStaffUid) {
+      return data.keys().hasAll([
+          'staffUid', 'ownerId', 'staffId', 'email', 'role', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'staffUid', 'ownerId', 'staffId', 'email', 'role', 'dataScope', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.staffUid)
+        && data.staffUid == docStaffUid
+        && isValidId(data.ownerId)
+        && isValidId(data.staffId)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isValidStaffRole(data.role)
+        && (!('dataScope' in data) || isValidDataScope(data.dataScope))
+        && isValidStaffStatus(data.status)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspacePresence(data, presenceId) {
+      return data.keys().hasAll([
+          'ownerId', 'memberUid', 'name', 'role', 'online', 'lastActiveAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'memberUid', 'name', 'role', 'online', 'lastActiveAt'
+        ])
+        && isValidId(data.ownerId)
+        && isValidId(data.memberUid)
+        && data.memberUid == presenceId
+        && data.memberUid == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isValidPresenceRole(data.role)
+        && data.online is bool
+        && data.lastActiveAt is timestamp;
+    }
+
+    function isValidBusinessProfile(data) {
+      return data.keys().hasAll([
+          'userId', 'name', 'address', 'phoneNumber', 'email', 'taxId', 'paymentNotes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'name', 'address', 'phoneNumber', 'email', 'taxId', 'paymentNotes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.address is string && data.address.size() <= 400
+        && data.phoneNumber is string && data.phoneNumber.size() <= 40
+        && data.email is string && data.email.size() <= 160
+        && data.taxId is string && data.taxId.size() <= 80
+        && data.paymentNotes is string && data.paymentNotes.size() <= 600
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClient(data) {
+      return data.keys().hasAll([
+          'userId', 'name', 'address', 'phoneNumber', 'email', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'name', 'address', 'phoneNumber', 'email', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
+        && data.address is string && data.address.size() <= 400
+        && data.phoneNumber is string && data.phoneNumber.size() <= 40
+        && data.email is string && data.email.size() <= 160
+        && data.notes is string && data.notes.size() <= 600
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogItem(data) {
+      return data.keys().hasAll([
+          'userId', 'name', 'description', 'unitPrice', 'unitLabel', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'name', 'description', 'unitPrice', 'unitLabel', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.description is string && data.description.size() <= 500
+        && data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 1000000000
+        && data.unitLabel is string && data.unitLabel.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll([
+          'userId', 'invoiceNumber', 'docType', 'clientId', 'clientName', 'profileId', 'profileName',
+          'issueDate', 'dueDate', 'currency', 'status', 'templateId',
+          'subtotal', 'taxRate', 'taxAmount', 'discountAmount', 'totalAmount', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'invoiceNumber', 'docType', 'clientId', 'clientName', 'profileId', 'profileName',
+          'issueDate', 'dueDate', 'currency', 'status', 'templateId',
+          'subtotal', 'taxRate', 'taxAmount', 'discountAmount', 'totalAmount', 'notes',
+          'createdByUid', 'createdByEmail', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.invoiceNumber is string && data.invoiceNumber.size() >= 1 && data.invoiceNumber.size() <= 60
+        && isValidDocType(data.docType)
+        && isValidId(data.clientId)
+        && data.clientName is string && data.clientName.size() >= 1 && data.clientName.size() <= 140
+        && isValidId(data.profileId)
+        && data.profileName is string && data.profileName.size() >= 1 && data.profileName.size() <= 140
+        && data.issueDate is string && data.issueDate.size() >= 8 && data.issueDate.size() <= 20
+        && data.dueDate is string && data.dueDate.size() >= 8 && data.dueDate.size() <= 20
+        && isValidCurrency(data.currency)
+        && isValidStatus(data.status)
+        && isValidTemplate(data.templateId)
+        && data.subtotal is number && data.subtotal >= 0 && data.subtotal <= 10000000000
+        && data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 100
+        && data.taxAmount is number && data.taxAmount >= 0 && data.taxAmount <= 10000000000
+        && data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 10000000000
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 10000000000
+        && data.notes is string && data.notes.size() <= 1000
+        && (!('createdByUid' in data) || (data.createdByUid is string && data.createdByUid.size() <= 128))
+        && (!('createdByEmail' in data) || (data.createdByEmail is string && data.createdByEmail.size() <= 160))
+        && (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLineItem(data, invoiceId) {
+      return data.keys().hasAll([
+          'userId', 'invoiceId', 'name', 'description', 'quantity', 'unitPrice', 'lineTotal', 'sortOrder', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'invoiceId', 'name', 'description', 'quantity', 'unitPrice', 'lineTotal', 'sortOrder', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && isValidId(data.invoiceId)
+        && data.invoiceId == invoiceId
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.description is string && data.description.size() <= 400
+        && data.quantity is number && data.quantity > 0 && data.quantity <= 1000000
+        && data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 1000000000
+        && data.lineTotal is number && data.lineTotal >= 0 && data.lineTotal <= 10000000000
+        && data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 10000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Private User Profile & Settings (PII-isolated strictly to account owner)
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'email', 'mobileNumber', 'defaultCurrency', 'defaultTemplate', 'invoicePrefix', 'defaultTaxRate', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Staff Members & Invitations
+    match /staffMembers/{staffId} {
+      allow get: if isVerifiedUser()
+        && isValidId(staffId)
+        && (
+          existing().ownerId == request.auth.uid
+          || existing().email == request.auth.token.email.lower()
+          || existing().staffUid == request.auth.uid
+        );
+      allow list: if isVerifiedUser()
+        && (
+          existing().ownerId == request.auth.uid
+          || existing().email == request.auth.token.email.lower()
+        );
+      allow create: if isVerifiedUser()
+        && isValidId(staffId)
+        && isValidStaffMember(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().staffUid == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(staffId)
+        && isValidStaffMember(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Owner updates staff details, role, dataScope, or status
+          (
+            existing().ownerId == request.auth.uid
+            && (incoming().staffUid == existing().staffUid || incoming().staffUid == '')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'email', 'mobileNumber', 'role', 'dataScope', 'status', 'ownerName', 'staffUid', 'updatedAt'
+            ])
+          )
+          ||
+          // Action 2: Invited staff binds their verified Firebase UID on sign-in
+          (
+            existing().email == request.auth.token.email.lower()
+            && existing().status == 'active'
+            && incoming().staffUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['staffUid', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(staffId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // Verified UID -> Owner Workspace Access Mapping (Master Gate Lookup)
+    match /workspaceAccess/{staffUid} {
+      allow get: if isVerifiedUser()
+        && isValidId(staffUid)
+        && (request.auth.uid == staffUid || existing().ownerId == request.auth.uid);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(staffUid)
+        && request.auth.uid == staffUid
+        && isValidWorkspaceAccess(incoming(), staffUid)
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/staffMembers/$(incoming().staffId))
+        && get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.ownerId == incoming().ownerId
+        && get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.email == request.auth.token.email.lower()
+        && get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.email == incoming().email
+        && get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.role == incoming().role
+        && (
+          !('dataScope' in incoming())
+          || (!('dataScope' in get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data) && incoming().dataScope == 'all')
+          || get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.dataScope == incoming().dataScope
+        )
+        && get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.status == 'active';
+      allow update: if isVerifiedUser()
+        && isValidId(staffUid)
+        && isValidWorkspaceAccess(incoming(), staffUid)
+        && incoming().staffUid == existing().staffUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Owner updates staff role/dataScope/status
+          (
+            existing().ownerId == request.auth.uid
+            && incoming().ownerId == existing().ownerId
+            && incoming().staffId == existing().staffId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'dataScope', 'status', 'email', 'updatedAt'])
+          )
+          ||
+          // Action 2: Staff refreshes binding against an active invitation
+          (
+            request.auth.uid == staffUid
+            && incoming().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'staffId', 'email', 'role', 'dataScope', 'status', 'updatedAt'])
+            && exists(/databases/$(database)/documents/staffMembers/$(incoming().staffId))
+            && get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.ownerId == incoming().ownerId
+            && get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.email == request.auth.token.email.lower()
+            && get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.email == incoming().email
+            && get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.role == incoming().role
+            && (
+              !('dataScope' in incoming())
+              || (!('dataScope' in get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data) && incoming().dataScope == 'all')
+              || get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.dataScope == incoming().dataScope
+            )
+            && get(/databases/$(database)/documents/staffMembers/$(incoming().staffId)).data.status == 'active'
+          )
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(staffUid)
+        && (request.auth.uid == staffUid || existing().ownerId == request.auth.uid);
+    }
+
+    // Real-Time Workspace Online Presence (zero PII; scoped to active workspace members)
+    match /workspacePresence/{presenceId} {
+      allow get: if isVerifiedUser()
+        && isValidId(presenceId)
+        && isWorkspaceMember(existing().ownerId);
+      allow list: if isVerifiedUser()
+        && isWorkspaceMember(existing().ownerId);
+      allow create: if isVerifiedUser()
+        && isValidId(presenceId)
+        && isValidWorkspacePresence(incoming(), presenceId)
+        && request.auth.uid == presenceId
+        && isWorkspaceMember(incoming().ownerId)
+        && incoming().lastActiveAt == request.time
+        && (
+          (isWorkspaceOwner(incoming().ownerId) && incoming().role == 'owner')
+          || (hasActiveWorkspaceAccess(incoming().ownerId) && incoming().role in ['manager', 'staff'])
+        );
+      allow update: if isVerifiedUser()
+        && isValidId(presenceId)
+        && isValidWorkspacePresence(incoming(), presenceId)
+        && request.auth.uid == presenceId
+        && isWorkspaceMember(existing().ownerId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().memberUid == existing().memberUid
+        && incoming().lastActiveAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'role', 'online', 'lastActiveAt'
+        ])
+        && (
+          (isWorkspaceOwner(incoming().ownerId) && incoming().role == 'owner')
+          || (hasActiveWorkspaceAccess(incoming().ownerId) && incoming().role in ['manager', 'staff'])
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(presenceId)
+        && (request.auth.uid == presenceId || isWorkspaceOwner(existing().ownerId));
+    }
+
+    // Sender Business Profiles
+    match /profiles/{profileId} {
+      allow get: if isVerifiedUser() && isValidId(profileId) && isWorkspaceMember(existing().userId);
+      allow list: if isVerifiedUser() && isWorkspaceMember(existing().userId);
+      allow create: if isVerifiedUser()
+        && isValidId(profileId)
+        && isValidBusinessProfile(incoming())
+        && isWorkspaceManagerOrOwner(incoming().userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(profileId)
+        && isValidBusinessProfile(incoming())
+        && isWorkspaceManagerOrOwner(existing().userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'address', 'phoneNumber', 'email', 'taxId', 'paymentNotes', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(profileId) && isWorkspaceManagerOrOwner(existing().userId);
+    }
+
+    // Clients Directory
+    match /clients/{clientId} {
+      allow get: if isVerifiedUser() && isValidId(clientId) && isWorkspaceMember(existing().userId);
+      allow list: if isVerifiedUser() && isWorkspaceMember(existing().userId);
+      allow create: if isVerifiedUser()
+        && isValidId(clientId)
+        && isValidClient(incoming())
+        && isWorkspaceMember(incoming().userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(clientId)
+        && isValidClient(incoming())
+        && isWorkspaceMember(existing().userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'address', 'phoneNumber', 'email', 'notes', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(clientId) && isWorkspaceManagerOrOwner(existing().userId);
+    }
+
+    // Reusable Catalog Items
+    match /items/{itemId} {
+      allow get: if isVerifiedUser() && isValidId(itemId) && isWorkspaceMember(existing().userId);
+      allow list: if isVerifiedUser() && isWorkspaceMember(existing().userId);
+      allow create: if isVerifiedUser()
+        && isValidId(itemId)
+        && isValidCatalogItem(incoming())
+        && isWorkspaceMember(incoming().userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(itemId)
+        && isValidCatalogItem(incoming())
+        && isWorkspaceMember(existing().userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'unitPrice', 'unitLabel', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(itemId) && isWorkspaceManagerOrOwner(existing().userId);
+    }
+
+    // Invoices & Estimates (enforces workspace membership + per-staff dataScope)
+    match /invoices/{invoiceId} {
+      allow get: if isVerifiedUser() && isValidId(invoiceId) && canAccessInvoiceDoc(existing());
+      allow list: if isVerifiedUser() && canAccessInvoiceDoc(existing());
+      allow create: if isVerifiedUser()
+        && isValidId(invoiceId)
+        && isValidInvoice(incoming())
+        && isWorkspaceMember(incoming().userId)
+        && (
+          isWorkspaceOwner(incoming().userId)
+          || (
+            'createdByEmail' in incoming()
+            && incoming().createdByEmail == request.auth.token.email.lower()
+            && 'createdByUid' in incoming()
+            && incoming().createdByUid == request.auth.uid
+          )
+        )
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/clients/$(incoming().clientId))
+        && get(/databases/$(database)/documents/clients/$(incoming().clientId)).data.userId == incoming().userId
+        && exists(/databases/$(database)/documents/profiles/$(incoming().profileId))
+        && get(/databases/$(database)/documents/profiles/$(incoming().profileId)).data.userId == incoming().userId;
+      allow update: if isVerifiedUser()
+        && isValidId(invoiceId)
+        && isValidInvoice(incoming())
+        && canAccessInvoiceDoc(existing())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Status-only update
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ||
+          // Action 2: Template-only update
+          incoming().diff(existing()).affectedKeys().hasOnly(['templateId', 'updatedAt'])
+          ||
+          // Action 3: Full invoice edit (creator attribution fields remain immutable)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'invoiceNumber', 'docType', 'clientId', 'clientName', 'profileId', 'profileName',
+              'issueDate', 'dueDate', 'currency', 'status', 'templateId',
+              'subtotal', 'taxRate', 'taxAmount', 'discountAmount', 'totalAmount', 'notes', 'updatedAt'
+            ])
+            && exists(/databases/$(database)/documents/clients/$(incoming().clientId))
+            && get(/databases/$(database)/documents/clients/$(incoming().clientId)).data.userId == existing().userId
+            && exists(/databases/$(database)/documents/profiles/$(incoming().profileId))
+            && get(/databases/$(database)/documents/profiles/$(incoming().profileId)).data.userId == existing().userId
+          )
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(invoiceId)
+        && isWorkspaceManagerOrOwner(existing().userId)
+        && canAccessInvoiceDoc(existing());
+
+      // Subcollection: Invoice Line Items (Master Gate checks parent invoice ownership & staff scope)
+      match /lineItems/{lineItemId} {
+        allow get: if isVerifiedUser()
+          && isValidId(invoiceId)
+          && isValidId(lineItemId)
+          && isWorkspaceMember(existing().userId)
+          && exists(/databases/$(database)/documents/invoices/$(invoiceId))
+          && get(/databases/$(database)/documents/invoices/$(invoiceId)).data.userId == existing().userId
+          && canAccessInvoiceDoc(get(/databases/$(database)/documents/invoices/$(invoiceId)).data);
+        allow list: if isVerifiedUser()
+          && isValidId(invoiceId)
+          && isWorkspaceMember(existing().userId)
+          && exists(/databases/$(database)/documents/invoices/$(invoiceId))
+          && canAccessInvoiceDoc(get(/databases/$(database)/documents/invoices/$(invoiceId)).data);
+        allow create: if isVerifiedUser()
+          && isValidId(invoiceId)
+          && isValidId(lineItemId)
+          && isValidLineItem(incoming(), invoiceId)
+          && isWorkspaceMember(incoming().userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (
+              exists(/databases/$(database)/documents/invoices/$(invoiceId))
+              && get(/databases/$(database)/documents/invoices/$(invoiceId)).data.userId == incoming().userId
+              && canAccessInvoiceDoc(get(/databases/$(database)/documents/invoices/$(invoiceId)).data)
+            )
+            ||
+            (
+              !exists(/databases/$(database)/documents/invoices/$(invoiceId))
+              && existsAfter(/databases/$(database)/documents/invoices/$(invoiceId))
+              && getAfter(/databases/$(database)/documents/invoices/$(invoiceId)).data.userId == incoming().userId
+              && canAccessInvoiceDoc(getAfter(/databases/$(database)/documents/invoices/$(invoiceId)).data)
+            )
+          );
+        allow update: if isVerifiedUser()
+          && isValidId(invoiceId)
+          && isValidId(lineItemId)
+          && isValidLineItem(incoming(), invoiceId)
+          && isWorkspaceMember(existing().userId)
+          && incoming().userId == existing().userId
+          && incoming().invoiceId == existing().invoiceId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/invoices/$(invoiceId))
+          && get(/databases/$(database)/documents/invoices/$(invoiceId)).data.userId == existing().userId
+          && canAccessInvoiceDoc(get(/databases/$(database)/documents/invoices/$(invoiceId)).data)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'description', 'quantity', 'unitPrice', 'lineTotal', 'sortOrder', 'updatedAt'
+          ]);
+        allow delete: if isVerifiedUser()
+          && isValidId(invoiceId)
+          && isValidId(lineItemId)
+          && isWorkspaceMember(existing().userId)
+          && exists(/databases/$(database)/documents/invoices/$(invoiceId))
+          && get(/databases/$(database)/documents/invoices/$(invoiceId)).data.userId == existing().userId
+          && canAccessInvoiceDoc(get(/databases/$(database)/documents/invoices/$(invoiceId)).data);
+      }
+    }
+  }
+}

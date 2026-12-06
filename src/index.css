@@ -1,0 +1,528 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --font-bn: "Hind Siliguri";
+}
+
+html[data-bn-font="hind-siliguri"] {
+  --font-bn: "Hind Siliguri";
+}
+
+html[data-bn-font="noto-serif-bengali"] {
+  --font-bn: "Noto Serif Bengali";
+}
+
+@theme {
+  --font-display: "DM Sans", var(--font-bn), system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", var(--font-bn), system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-brand: #1677FF;
+  --color-brand-hover: #0E63E0;
+  --color-rail: #070709;
+  --color-surface: #F4F5F7;
+}
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  html.dark {
+    color-scheme: dark;
+  }
+  body {
+    font-family: "DM Sans", var(--font-bn), system-ui, -apple-system, sans-serif;
+  }
+  h1, h2, h3, h4 {
+    font-family: "DM Sans", var(--font-bn), system-ui, -apple-system, sans-serif;
+  }
+}
+
+.font-bn-hind {
+  font-family: "DM Sans", "Hind Siliguri", system-ui, sans-serif;
+}
+
+.font-bn-noto-serif {
+  font-family: "DM Sans", "Noto Serif Bengali", Georgia, serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.no-number-spinner::-webkit-outer-spin-button,
+.no-number-spinner::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.no-number-spinner {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+/* ============================================================================
+   Eye-Comfort Deep Charcoal & Soft Slate Dark Theme
+   Strictly excludes .invoice-paper-sheet so A4 invoices, template previews,
+   and PDF/print exports always render on crisp white paper.
+   ============================================================================ */
+html.dark body {
+  background-color: #0d1117;
+  color: #dce3ee;
+}
+
+/* Outer Shell, Sidebar Rail & Pitch-Black Surfaces -> Soft Charcoal */
+html.dark .bg-\[\#070709\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: #0d1117 !important;
+}
+
+html.dark .bg-\[\#08090C\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: #192232 !important;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+html.dark .bg-\[\#111216\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: #212c3f !important;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+html.dark .hover\:bg-slate-800:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover {
+  background-color: #2a3850 !important;
+}
+
+/* Primary Workspace & Card Surfaces */
+html.dark main.bg-white,
+html.dark .bg-white:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):not([data-keep-light="true"]):not([data-status-tabs="true"] *):not([data-segmented="true"] *) {
+  background-color: #131924 !important;
+}
+
+html.dark [data-keep-light="true"] {
+  background-color: #e2e8f0 !important;
+}
+
+html.dark .bg-\[\#F8F9FB\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-\[\#F8FAFC\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-\[\#FAFAFB\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-\[\#F9FAFB\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-\[\#F7F8FA\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: #18202e !important;
+}
+
+html.dark .bg-\[\#F4F5F7\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-\[\#F3F4F6\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: #1c2536 !important;
+}
+
+html.dark .bg-\[\#F4F7FC\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: #182132 !important;
+}
+
+html.dark .bg-\[\#F4F8FF\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-\[\#EBF2FF\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(59, 130, 246, 0.14) !important;
+}
+
+html.dark .from-\[\#F8FAFF\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-image: linear-gradient(135deg, #172033 0%, #131924 60%, #131924 100%) !important;
+}
+
+html.dark .bg-slate-50:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-slate-50\/70:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-slate-50\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-slate-50\/90:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: #171f2e !important;
+}
+
+html.dark tr.bg-slate-50\/70:not(.invoice-paper-sheet *),
+html.dark .bg-slate-50\/60:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(255, 255, 255, 0.03) !important;
+}
+
+html.dark .bg-slate-100:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: #202b3d !important;
+}
+
+html.dark .bg-slate-200:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-slate-200\/60:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-slate-200\/70:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-slate-200\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: #243044 !important;
+}
+
+/* Hover Surfaces */
+html.dark .hover\:bg-slate-50:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-slate-50\/90:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-\[\#F8F9FB\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-\[\#F7F8FA\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-\[\#F4F5F7\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-\[\#ECEEF2\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover {
+  background-color: #1f2a3d !important;
+}
+
+html.dark .hover\:bg-\[\#EBF2FF\]\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-\[\#DCE9FF\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover {
+  background-color: #223049 !important;
+}
+
+html.dark .hover\:bg-slate-100:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-slate-200:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-slate-200\/60:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-slate-200\/70:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-slate-200\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover {
+  background-color: #27344a !important;
+}
+
+html.dark .focus\:bg-white:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):focus {
+  background-color: #111722 !important;
+}
+
+/* Calm Brand Blue & WhatsApp Green (Anti-Glare Dark Compensation) */
+html.dark .bg-\[\#1677FF\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):not([data-status-tabs="true"]):not([data-segmented="true"]) {
+  background-color: #2563eb !important;
+}
+
+html.dark .hover\:bg-\[\#0E63E0\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover,
+html.dark .hover\:bg-\[\#126AE8\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover {
+  background-color: #1d4ed8 !important;
+}
+
+html.dark .bg-\[\#25D366\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: #1c9c4e !important;
+  color: #ecfdf3 !important;
+}
+
+html.dark .hover\:bg-\[\#1EBE5D\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover {
+  background-color: #168742 !important;
+}
+
+/* Tinted Semantic Surfaces (Badges, Alerts, Status Banners) */
+html.dark .bg-blue-50:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-blue-50\/50:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-blue-50\/60:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-blue-50\/70:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-blue-50\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-blue-100:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(59, 130, 246, 0.15) !important;
+}
+
+html.dark .bg-emerald-50:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-emerald-50\/60:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-emerald-50\/70:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-emerald-50\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(16, 185, 129, 0.14) !important;
+}
+
+html.dark .bg-amber-50:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-amber-50\/70:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-amber-50\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-amber-100:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-amber-100\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(245, 158, 11, 0.14) !important;
+}
+
+html.dark .bg-red-50:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-red-50\/60:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-red-50\/70:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-red-50\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-red-100:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(239, 68, 68, 0.14) !important;
+}
+
+html.dark .bg-violet-50:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-indigo-50:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(139, 92, 246, 0.15) !important;
+}
+
+html.dark .hover\:bg-red-100:not(.invoice-paper-sheet *):hover {
+  background-color: rgba(239, 68, 68, 0.22) !important;
+}
+
+html.dark .hover\:bg-blue-100:not(.invoice-paper-sheet *):hover {
+  background-color: rgba(59, 130, 246, 0.22) !important;
+}
+
+html.dark .hover\:bg-amber-100\/80:not(.invoice-paper-sheet *):hover {
+  background-color: rgba(245, 158, 11, 0.22) !important;
+}
+
+/* Soft Off-White Typography Hierarchy (Reduced Halation & Eye Strain) */
+html.dark .text-white:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  color: #e6edf7 !important;
+}
+
+html.dark .text-slate-900:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .text-\[\#0F172A\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  color: #dce3ee !important;
+}
+
+html.dark .text-slate-800:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  color: #cfd8e6 !important;
+}
+
+html.dark .text-slate-700:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  color: #b7c3d6 !important;
+}
+
+html.dark .text-slate-600:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  color: #94a3b8 !important;
+}
+
+html.dark .text-slate-500:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  color: #8896ac !important;
+}
+
+html.dark .hover\:text-slate-900:not(.invoice-paper-sheet *):hover,
+html.dark .hover\:text-slate-700:not(.invoice-paper-sheet *):hover {
+  color: #e8eef7 !important;
+}
+
+/* Softened Semantic Text on Dark Surfaces */
+html.dark .text-\[\#16A34A\]:not(.invoice-paper-sheet *) {
+  color: #4ade80 !important;
+}
+
+html.dark .text-\[\#DC2626\]:not(.invoice-paper-sheet *) {
+  color: #f87171 !important;
+}
+
+html.dark .text-\[\#1677FF\]:not(.invoice-paper-sheet *) {
+  color: #60a5fa !important;
+}
+
+html.dark .text-emerald-900:not(.invoice-paper-sheet *),
+html.dark .text-emerald-800:not(.invoice-paper-sheet *),
+html.dark .text-emerald-700:not(.invoice-paper-sheet *) {
+  color: #6ee7b7 !important;
+}
+
+html.dark .text-amber-900:not(.invoice-paper-sheet *),
+html.dark .text-amber-800:not(.invoice-paper-sheet *),
+html.dark .text-amber-700:not(.invoice-paper-sheet *) {
+  color: #fcd34d !important;
+}
+
+html.dark .text-red-800:not(.invoice-paper-sheet *),
+html.dark .text-red-700:not(.invoice-paper-sheet *),
+html.dark .text-red-600:not(.invoice-paper-sheet *) {
+  color: #fca5a5 !important;
+}
+
+html.dark .text-blue-900:not(.invoice-paper-sheet *),
+html.dark .text-blue-800:not(.invoice-paper-sheet *),
+html.dark .text-blue-700:not(.invoice-paper-sheet *) {
+  color: #93c5fd !important;
+}
+
+html.dark .text-violet-700:not(.invoice-paper-sheet *),
+html.dark .text-indigo-700:not(.invoice-paper-sheet *) {
+  color: #c4b5fd !important;
+}
+
+/* Soft Tinted Status Badges (Declared after typography so badge text colors always win) */
+html.dark .bg-\[\#22C55E\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-\[\#22C55E\].text-white:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(34, 197, 94, 0.16) !important;
+  color: #6ee7b7 !important;
+  border: 1px solid rgba(52, 211, 153, 0.34);
+}
+
+html.dark .hover\:bg-\[\#16A34A\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover {
+  background-color: rgba(34, 197, 94, 0.25) !important;
+}
+
+html.dark .bg-\[\#F59E0B\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-\[\#F59E0B\].text-white:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(245, 158, 11, 0.16) !important;
+  color: #fcd34d !important;
+  border: 1px solid rgba(251, 191, 36, 0.34);
+}
+
+html.dark .hover\:bg-\[\#D97706\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover {
+  background-color: rgba(245, 158, 11, 0.25) !important;
+}
+
+html.dark .bg-\[\#EF4444\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-\[\#EF4444\].text-white:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(239, 68, 68, 0.16) !important;
+  color: #fca5a5 !important;
+  border: 1px solid rgba(248, 113, 113, 0.34);
+}
+
+html.dark .hover\:bg-\[\#DC2626\]:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover {
+  background-color: rgba(239, 68, 68, 0.25) !important;
+}
+
+html.dark .bg-slate-600:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .bg-slate-600.text-white:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) {
+  background-color: rgba(148, 163, 184, 0.16) !important;
+  color: #cbd5e1 !important;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+
+html.dark .hover\:bg-slate-700:not(.invoice-paper-sheet):not(.invoice-paper-sheet *):hover {
+  background-color: rgba(148, 163, 184, 0.25) !important;
+}
+
+html.dark .bg-\[\#22C55E\] svg,
+html.dark .bg-\[\#F59E0B\] svg,
+html.dark .bg-\[\#EF4444\] svg,
+html.dark .bg-slate-600 svg {
+  color: currentColor !important;
+}
+
+/* Neutral Creator Pill Badge (Matches adjacent pill geometry with normal neutral color) */
+.creator-badge-neutral {
+  background-color: #f1f5f9;
+  color: #334155;
+  border: 1px solid #e2e8f0;
+}
+
+html.dark .creator-badge-neutral {
+  background-color: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  border-color: rgba(148, 163, 184, 0.24);
+}
+
+/* Segmented Status Filter Bar & Segmented Mode Switchers (AuthScreen, InvoiceBuilderModal, Status Tabs) */
+html.dark [data-status-tabs="true"].bg-\[\#1677FF\],
+html.dark [data-status-tabs="true"],
+html.dark [data-segmented="true"].bg-\[\#1677FF\],
+html.dark [data-segmented="true"].bg-slate-200\/80,
+html.dark [data-segmented="true"] {
+  background-color: #1a2333 !important;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+html.dark [data-status-tabs="true"] button:not([data-active="true"]),
+html.dark [data-segmented="true"] button:not([data-active="true"]) {
+  color: #9aa7bc !important;
+}
+
+html.dark [data-status-tabs="true"] button:not([data-active="true"]):hover,
+html.dark [data-segmented="true"] button:not([data-active="true"]):hover {
+  color: #dce3ee !important;
+}
+
+html.dark [data-status-tabs="true"] button.bg-white,
+html.dark [data-status-tabs="true"] button.bg-white.text-\[\#1677FF\],
+html.dark [data-segmented="true"] button.bg-white,
+html.dark [data-segmented="true"] button.bg-white.text-slate-900,
+html.dark [data-segmented="true"] button.bg-white.text-\[\#0F172A\],
+html.dark [data-segmented="true"] button.bg-white.text-\[\#1677FF\] {
+  background-color: #2563eb !important;
+  color: #eff6ff !important;
+  box-shadow: none !important;
+}
+
+/* Ultra-Subtle Hairline Borders & Table Row Dividers (Eliminates White Stripes!) */
+html.dark .border-slate-100:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .border-slate-100\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .border-slate-100\/90:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .divide-slate-100:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) > *,
+html.dark .divide-slate-100\/90:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) > * {
+  border-color: rgba(148, 163, 184, 0.09) !important;
+}
+
+/* When Alternating Row Shading ("সারির রঙ") is enabled, hide table row dividers completely */
+html.dark tbody[data-striped="true"].divide-slate-100\/90:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) > *,
+html.dark tbody[data-striped="true"].divide-slate-100:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) > *,
+html.dark tbody[data-striped="true"] > * {
+  border-color: transparent !important;
+}
+
+html.dark .border-slate-200:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .border-slate-200\/50:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .border-slate-200\/60:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .border-slate-200\/70:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .border-slate-200\/80:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .border-slate-200\/90:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .divide-slate-200:not(.invoice-paper-sheet):not(.invoice-paper-sheet *) > * {
+  border-color: rgba(148, 163, 184, 0.12) !important;
+}
+
+html.dark .border-slate-300:not(.invoice-paper-sheet):not(.invoice-paper-sheet *),
+html.dark .hover\:border-slate-300:not(.invoice-paper-sheet *):hover {
+  border-color: rgba(148, 163, 184, 0.22) !important;
+}
+
+html.dark .border-emerald-200:not(.invoice-paper-sheet *),
+html.dark .border-emerald-200\/80:not(.invoice-paper-sheet *) {
+  border-color: rgba(16, 185, 129, 0.28) !important;
+}
+
+html.dark .border-amber-200:not(.invoice-paper-sheet *),
+html.dark .border-amber-200\/80:not(.invoice-paper-sheet *) {
+  border-color: rgba(245, 158, 11, 0.28) !important;
+}
+
+html.dark .border-red-200:not(.invoice-paper-sheet *),
+html.dark .border-red-200\/80:not(.invoice-paper-sheet *) {
+  border-color: rgba(239, 68, 68, 0.28) !important;
+}
+
+html.dark .border-blue-200:not(.invoice-paper-sheet *),
+html.dark .border-blue-100:not(.invoice-paper-sheet *) {
+  border-color: rgba(96, 165, 250, 0.28) !important;
+}
+
+/* Native Inputs & Placeholders in Dark Mode */
+html.dark input:not(.invoice-paper-sheet *)::placeholder,
+html.dark textarea:not(.invoice-paper-sheet *)::placeholder {
+  color: #6b7a90 !important;
+}
+
+/* Keep Solid White Active Tab Pills Crisp on Brand Blue Switchers (except dark segmented/status tabs) */
+html.dark .bg-\[\#1677FF\]:not([data-status-tabs="true"]):not([data-segmented="true"]) .bg-white {
+  background-color: #e6edf7 !important;
+  color: #0f172a !important;
+}
+
+/* Main Workspace Frame Separation in Dark Mode */
+html.dark main {
+  border: 1px solid rgba(148, 163, 184, 0.13);
+}
+
+/* Performance: Skip offscreen table row paint/layout work (excludes printable invoice sheets) */
+@supports (content-visibility: auto) {
+  main tbody:not(.invoice-paper-sheet *) > tr {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 58px;
+  }
+}
+
+/* Performance: Eliminate expensive GPU backdrop-blur compositing on mobile & reduced-motion devices */
+@media (max-width: 767px), (prefers-reduced-motion: reduce) {
+  .backdrop-blur-\[2px\],
+  .backdrop-blur-xs,
+  .backdrop-blur-sm {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}
+
+@media print {
+  html.dark,
+  html.dark body {
+    color-scheme: light !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  body {
+    background: #ffffff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only-sheet {
+    position: static !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+}

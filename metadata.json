@@ -1,0 +1,8 @@
+{
+  "name": "Pixora It invoice maker",
+  "description": "Client billing and invoicing workspace with mobile-number login, multi-currency support (BDT/USD/EUR/GBP), clients/profiles/items management, and multi-template PDF export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
