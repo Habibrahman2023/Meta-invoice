@@ -612,6 +612,7 @@ export function StockAdjustmentModal({
   const [manualUsdt, setManualUsdt] = useState('');
   const [usdtAutoMode, setUsdtAutoMode] = useState(true);
   const [cashoutChargeBdt, setCashoutChargeBdt] = useState('');
+  const [binanceBuyFeeUsdt, setBinanceBuyFeeUsdt] = useState('0.06');
 
   // Stage 2 & 3 Transfers: Binance -> Card, Card -> Meta Ads
   const [sourceItemId, setSourceItemId] = useState('');
@@ -691,6 +692,7 @@ export function StockAdjustmentModal({
     setManualUsdt('');
     setUsdtAutoMode(true);
     setCashoutChargeBdt('');
+    setBinanceBuyFeeUsdt('0.06');
 
     if (resolvedMode === 'binance_to_card') {
       setSourceItemId(binanceItem?.id || fallbackItem?.id || '');
@@ -760,22 +762,26 @@ export function StockAdjustmentModal({
   const buyRateNum = Math.max(0, Number(buyRate) || 0);
   const manualUsdtNum = Math.max(0, Number(manualUsdt) || 0);
   const cashoutNum = Math.max(0, Number(cashoutChargeBdt) || 0);
+  const binanceFeeNum = Math.max(0, Number(binanceBuyFeeUsdt) || 0);
 
   const autoUsdtRaw = buyRateNum > 0 ? bdtPaidNum / buyRateNum : 0;
   const autoUsdtDisplay = autoUsdtRaw > 0 ? round2(autoUsdtRaw).toFixed(2) : '';
   const receivedUsdtRaw =
     !usdtAutoMode && manualUsdt.trim() !== '' ? manualUsdtNum : autoUsdtRaw;
   const receivedUsdt = round2(receivedUsdtRaw);
+  const netBinanceUsdtRaw = Math.max(0, receivedUsdtRaw - binanceFeeNum);
+  const netBinanceUsdt = round2(netBinanceUsdtRaw);
   const totalBdtSpent = bdtPaidNum + cashoutNum;
   const totalBdtRounded = round2(totalBdtSpent);
-  const effectiveCostPerUsdt = receivedUsdtRaw > 0 ? round2(totalBdtSpent / receivedUsdtRaw) : 0;
+  const effectiveCostPerUsdt =
+    netBinanceUsdtRaw > 0 ? round2(totalBdtSpent / netBinanceUsdtRaw) : 0;
 
   if (!open) return null;
 
-  const qtyNum = entryMode === 'binance_buy' ? receivedUsdt : Math.max(0, Number(quantity) || 0);
+  const qtyNum = entryMode === 'binance_buy' ? netBinanceUsdt : Math.max(0, Number(quantity) || 0);
   const signedDelta =
     entryMode === 'binance_buy'
-      ? receivedUsdt
+      ? netBinanceUsdt
       : movementType === 'purchase' || movementType === 'return'
         ? qtyNum
         : movementType === 'sale'
@@ -981,8 +987,8 @@ export function StockAdjustmentModal({
       return;
     }
     if (entryMode === 'binance_buy') {
-      if (receivedUsdt <= 0) {
-        setError(t('inventory.dollarErrNoNet'));
+      if (netBinanceUsdt <= 0) {
+        setError(t('inventory.binanceBuyErrNoNet'));
         return;
       }
       setSaving(true);
@@ -991,7 +997,10 @@ export function StockAdjustmentModal({
         const calcSummary = [
           `Binance USDT Purchase: ${formatMoney(totalBdtRounded, 'BDT')}`,
           cashoutNum > 0 ? `(incl. ৳${round2(cashoutNum)} Cashout)` : '',
-          `→ ${receivedUsdt.toFixed(2)} USDT @ ৳${effectiveCostPerUsdt.toFixed(2)}/USDT`,
+          binanceFeeNum > 0
+            ? `(${receivedUsdt.toFixed(2)} - ${round2(binanceFeeNum).toFixed(2)} Fee)`
+            : '',
+          `→ ${netBinanceUsdt.toFixed(2)} USDT @ ৳${effectiveCostPerUsdt.toFixed(2)}/USDT`,
         ]
           .filter(Boolean)
           .join(' ');
@@ -1000,14 +1009,14 @@ export function StockAdjustmentModal({
         await onSubmit({
           itemId,
           movementType: 'purchase',
-          quantity: receivedUsdt,
+          quantity: netBinanceUsdt,
           unitCost: effectiveCostPerUsdt,
           movementDate,
           referenceLabel: referenceLabel.trim() || 'Binance P2P',
           note: finalNote,
           recordExpense: recordExpense && totalBdtRounded > 0,
           expenseAmount: totalBdtRounded,
-          expenseTitle: `Binance USDT Purchase: ${selectedItem?.name || 'Binance USDT'} (${receivedUsdt.toFixed(2)} USDT @ ৳${effectiveCostPerUsdt.toFixed(2)})`,
+          expenseTitle: `Binance USDT Purchase: ${selectedItem?.name || 'Binance USDT'} (${netBinanceUsdt.toFixed(2)} USDT @ ৳${effectiveCostPerUsdt.toFixed(2)})`,
           expenseCategory: t('inventory.dollarExpenseCategory'),
           paymentMethod,
           partyName: partyName.trim() || 'Binance P2P',
@@ -1673,6 +1682,42 @@ export function StockAdjustmentModal({
                     />
                   </div>
                 </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      {t('inventory.binanceBuyFeeLabel')}
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={binanceBuyFeeUsdt}
+                      onChange={(e) => setBinanceBuyFeeUsdt(e.target.value)}
+                      placeholder="0.06"
+                      className="w-full px-4 py-3 rounded-xl bg-[#F8F9FB] focus:bg-white border border-slate-200 focus:border-[#1677FF] text-sm font-mono tabular-nums outline-none"
+                    />
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      {t('inventory.binanceBuyFeeHint')}
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      {t('inventory.binanceBuyNetTitle')}
+                    </label>
+                    <div className="w-full px-4 py-3 rounded-xl bg-emerald-50/70 border border-emerald-200/80 flex items-center justify-between gap-2">
+                      <span className="text-sm font-mono font-extrabold tabular-nums text-emerald-700">
+                        {netBinanceUsdt.toFixed(2)} USDT
+                      </span>
+                      {effectiveCostPerUsdt > 0 && (
+                        <span className="text-xs font-mono font-semibold tabular-nums text-slate-600">
+                          ৳{effectiveCostPerUsdt.toFixed(2)} / USDT
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
               </div>
 
               {/* Date, Reference, Note */}
@@ -2168,7 +2213,7 @@ export function StockAdjustmentModal({
                       {t('inventory.binanceBuyNetTitle')}
                     </p>
                     <p className="text-xl sm:text-2xl font-extrabold font-mono tabular-nums text-white mt-1">
-                      +{receivedUsdt.toFixed(2)}
+                      +{netBinanceUsdt.toFixed(2)}
                     </p>
                   </div>
                   <div className="rounded-2xl bg-[#1677FF] p-4 text-center">
@@ -2228,6 +2273,20 @@ export function StockAdjustmentModal({
                     <span className="text-slate-400">{t('inventory.dollarRowReceivedUsdt')}</span>
                     <span className="font-mono font-semibold tabular-nums text-white">
                       {receivedUsdt.toFixed(2)} USDT
+                    </span>
+                  </div>
+                  {binanceFeeNum > 0 && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">{t('inventory.binanceBuyRowFee')}</span>
+                      <span className="font-mono font-semibold tabular-nums text-red-400">
+                        - {round2(binanceFeeNum).toFixed(2)} USDT
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between pt-2 border-t border-white/10">
+                    <span className="font-bold text-emerald-300">{t('inventory.binanceBuyNetTitle')}</span>
+                    <span className="font-mono font-extrabold tabular-nums text-emerald-400">
+                      {netBinanceUsdt.toFixed(2)} USDT
                     </span>
                   </div>
                 </div>
