@@ -2333,6 +2333,358 @@ export function StockAdjustmentModal({
   );
 }
 
+interface ParsedBinancePurchaseNote {
+  totalPaidBdt: number;
+  cashoutBdt: number;
+  usdtSpendBdt: number;
+  grossUsdt: number;
+  feeUsdt: number;
+  netUsdt: number;
+  effectiveRate: number;
+  userNote: string;
+}
+
+function parseBinancePurchaseNote(note: string | undefined): ParsedBinancePurchaseNote | null {
+  if (!note) return null;
+  const trimmed = note.trim();
+  if (!trimmed.startsWith('Binance USDT Purchase:')) return null;
+
+  const parseNum = (raw?: string): number => {
+    if (!raw) return 0;
+    const n = Number(raw.replace(/,/g, ''));
+    return Number.isFinite(n) ? n : 0;
+  };
+
+  const totalMatch = trimmed.match(/^Binance USDT Purchase:\s*৳?([\d,]+(?:\.\d+)?)/i);
+  if (!totalMatch) return null;
+
+  const cashoutMatch = trimmed.match(/\(incl\.\s*৳?([\d,]+(?:\.\d+)?)\s*Cashout\)/i);
+  const feePairMatch = trimmed.match(/\(([\d,]+(?:\.\d+)?)\s*-\s*([\d,]+(?:\.\d+)?)\s*Fee\)/i);
+  const netRateMatch = trimmed.match(
+    /→\s*([\d,]+(?:\.\d+)?)\s*USDT\s*@\s*৳?([\d,]+(?:\.\d+)?)\/USDT/i
+  );
+  const userNoteMatch = trimmed.match(/\/USDT\s*·\s*(.+)$/);
+
+  const totalPaidBdt = round2(parseNum(totalMatch[1]));
+  const cashoutBdt = round2(parseNum(cashoutMatch?.[1]));
+  const usdtSpendBdt = round2(Math.max(0, totalPaidBdt - cashoutBdt));
+  const netUsdt = round2(parseNum(netRateMatch?.[1]));
+  const grossUsdt = feePairMatch ? round2(parseNum(feePairMatch[1])) : netUsdt;
+  const feeUsdt = feePairMatch ? round2(parseNum(feePairMatch[2])) : 0;
+  const effectiveRate = round2(parseNum(netRateMatch?.[2]));
+  const userNote = (userNoteMatch?.[1] || '').trim();
+
+  if (totalPaidBdt <= 0 && netUsdt <= 0) return null;
+
+  return {
+    totalPaidBdt,
+    cashoutBdt,
+    usdtSpendBdt,
+    grossUsdt,
+    feeUsdt,
+    netUsdt,
+    effectiveRate,
+    userNote,
+  };
+}
+
+function MovementDetailsModal({
+  movement,
+  item,
+  currency,
+  onClose,
+}: {
+  movement: InventoryMovementRecord | null;
+  item?: CatalogItem;
+  currency: CurrencyCode;
+  onClose: () => void;
+}) {
+  const { t } = useLanguage();
+
+  useEffect(() => {
+    if (!movement) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [movement, onClose]);
+
+  if (!movement || typeof document === 'undefined') return null;
+
+  const isPositive = movement.quantityDelta >= 0;
+  const isInvoiceRef = movement.referenceType === 'invoice';
+  const unitLabel = item?.unitLabel ? ` ${item.unitLabel}` : '';
+  const totalValue =
+    movement.totalCost > 0
+      ? round2(movement.totalCost)
+      : round2(Math.abs(movement.quantityDelta) * Number(movement.unitCost || 0));
+
+  const typeLabel = t(
+    movement.movementType === 'purchase'
+      ? 'inventory.typePurchase'
+      : movement.movementType === 'sale'
+        ? 'inventory.typeSale'
+        : movement.movementType === 'return'
+          ? 'inventory.typeReturn'
+          : 'inventory.typeAdjustment'
+  );
+
+  const typeBadgeClass =
+    movement.movementType === 'purchase' || movement.movementType === 'return'
+      ? 'bg-emerald-50 text-emerald-700'
+      : movement.movementType === 'sale'
+        ? 'bg-blue-50 text-[#1677FF]'
+        : 'bg-amber-50 text-amber-700';
+
+  const sourceLabel =
+    movement.referenceType === 'invoice'
+      ? t('inventory.movementSourceInvoice')
+      : movement.referenceType === 'expense'
+        ? t('inventory.movementSourceExpense')
+        : t('inventory.movementSourceManual');
+
+  const binanceBreakdown = parseBinancePurchaseNote(movement.note);
+
+  const recordedAtLabel = (() => {
+    if (!movement.createdAt) return '—';
+    const d = new Date(movement.createdAt);
+    if (Number.isNaN(d.getTime())) return movement.createdAt;
+    return d.toLocaleString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  })();
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="movement-details-title"
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-2xl bg-white rounded-3xl border border-slate-200/80 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+      >
+        {/* Header */}
+        <div className="px-6 py-5 border-b border-slate-200/80 flex items-start justify-between gap-4 bg-[#F8F9FB]">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap mb-1.5">
+              <span
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold ${typeBadgeClass}`}
+              >
+                {isPositive ? (
+                  <ArrowDownLeft className="w-3 h-3" />
+                ) : (
+                  <ArrowUpRight className="w-3 h-3" />
+                )}
+                {typeLabel}
+              </span>
+              <span className="text-xs font-mono text-slate-500">
+                {formatDisplayDate(movement.movementDate || movement.createdAt)}
+              </span>
+            </div>
+            <h2
+              id="movement-details-title"
+              className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight truncate"
+            >
+              {movement.itemName}
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {t('inventory.movementDetailsTitle')}
+              {item?.sku ? ` · SKU: ${item.sku}` : ''}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={t('common.close')}
+            className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 inline-flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="p-6 overflow-y-auto space-y-5">
+          {/* 4 Summary Tiles */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="rounded-2xl bg-[#F4F5F7] px-3.5 py-3 border border-slate-200/70">
+              <p className="text-[11px] font-semibold text-slate-500">
+                {t('inventory.movementQtyChange')}
+              </p>
+              <p
+                className={`mt-1 text-base font-mono font-extrabold tabular-nums ${
+                  isPositive ? 'text-emerald-600' : 'text-red-600'
+                }`}
+              >
+                {isPositive ? `+${movement.quantityDelta}` : movement.quantityDelta}
+                <span className="text-xs font-semibold opacity-80">{unitLabel}</span>
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#F4F5F7] px-3.5 py-3 border border-slate-200/70">
+              <p className="text-[11px] font-semibold text-slate-500">
+                {t('inventory.movementUnitCost')}
+              </p>
+              <p className="mt-1 text-base font-mono font-bold tabular-nums text-slate-900">
+                {movement.unitCost > 0 ? formatMoney(movement.unitCost, currency) : '—'}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#F4F5F7] px-3.5 py-3 border border-slate-200/70">
+              <p className="text-[11px] font-semibold text-slate-500">
+                {t('inventory.movementTotalCost')}
+              </p>
+              <p className="mt-1 text-base font-mono font-bold tabular-nums text-slate-900">
+                {totalValue > 0 ? formatMoney(totalValue, currency) : '—'}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#F4F5F7] px-3.5 py-3 border border-slate-200/70">
+              <p className="text-[11px] font-semibold text-slate-500">
+                {t('inventory.movementBalanceAfter')}
+              </p>
+              <p className="mt-1 text-base font-mono font-bold tabular-nums text-slate-900">
+                {round2(movement.balanceAfter)}
+                <span className="text-xs font-semibold text-slate-500">{unitLabel}</span>
+              </p>
+            </div>
+          </div>
+
+          {/* Structured Binance Purchase Breakdown (when applicable) */}
+          {binanceBreakdown && (
+            <div className="rounded-2xl bg-amber-50/70 border border-amber-200/80 p-4 space-y-3">
+              <div className="flex items-center gap-2">
+                <Calculator className="w-4 h-4 text-amber-700 shrink-0" />
+                <h3 className="text-sm font-bold text-slate-900">
+                  {t('inventory.movementPurchaseBreakdown')}
+                </h3>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                <div className="rounded-xl bg-white px-3 py-2.5 border border-amber-200/80">
+                  <p className="text-[11px] font-medium text-slate-500">
+                    {t('inventory.movementBreakdownTotalPaid')}
+                  </p>
+                  <p className="text-sm font-mono font-bold tabular-nums text-slate-900 mt-0.5">
+                    {formatMoney(binanceBreakdown.totalPaidBdt, 'BDT')}
+                  </p>
+                </div>
+                {binanceBreakdown.cashoutBdt > 0 && (
+                  <div className="rounded-xl bg-white px-3 py-2.5 border border-amber-200/80">
+                    <p className="text-[11px] font-medium text-slate-500">
+                      {t('inventory.movementBreakdownUsdtSpend')}
+                    </p>
+                    <p className="text-sm font-mono font-bold tabular-nums text-slate-900 mt-0.5">
+                      {formatMoney(binanceBreakdown.usdtSpendBdt, 'BDT')}
+                    </p>
+                  </div>
+                )}
+                <div className="rounded-xl bg-white px-3 py-2.5 border border-amber-200/80">
+                  <p className="text-[11px] font-medium text-slate-500">
+                    {t('inventory.movementBreakdownCashout')}
+                  </p>
+                  <p className="text-sm font-mono font-bold tabular-nums text-slate-900 mt-0.5">
+                    {formatMoney(binanceBreakdown.cashoutBdt, 'BDT')}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-white px-3 py-2.5 border border-amber-200/80">
+                  <p className="text-[11px] font-medium text-slate-500">
+                    {t('inventory.movementBreakdownGrossUsdt')}
+                  </p>
+                  <p className="text-sm font-mono font-bold tabular-nums text-slate-900 mt-0.5">
+                    {binanceBreakdown.grossUsdt.toFixed(2)} USDT
+                  </p>
+                </div>
+                <div className="rounded-xl bg-white px-3 py-2.5 border border-amber-200/80">
+                  <p className="text-[11px] font-medium text-slate-500">
+                    {t('inventory.movementBreakdownFee')}
+                  </p>
+                  <p className="text-sm font-mono font-bold tabular-nums text-red-600 mt-0.5">
+                    -{binanceBreakdown.feeUsdt.toFixed(2)} USDT
+                  </p>
+                </div>
+                <div className="rounded-xl bg-white px-3 py-2.5 border border-amber-200/80">
+                  <p className="text-[11px] font-medium text-slate-500">
+                    {t('inventory.movementBreakdownNetUsdt')}
+                  </p>
+                  <p className="text-sm font-mono font-extrabold tabular-nums text-emerald-600 mt-0.5">
+                    {binanceBreakdown.netUsdt.toFixed(2)} USDT
+                  </p>
+                </div>
+                <div className="rounded-xl bg-white px-3 py-2.5 border border-amber-200/80 col-span-2 sm:col-span-3 flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-600">
+                    {t('inventory.movementBreakdownEffectiveRate')}
+                  </span>
+                  <span className="text-sm font-mono font-extrabold tabular-nums text-[#1677FF]">
+                    {formatMoney(binanceBreakdown.effectiveRate, 'BDT')} / USDT
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Metadata Details */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+            <div className="rounded-2xl bg-[#F8F9FB] px-4 py-3 border border-slate-200/70">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                {t('inventory.movementReference')}
+              </p>
+              <p className="mt-1 font-mono text-sm font-semibold text-slate-900 break-all select-all">
+                {movement.referenceLabel || '—'}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#F8F9FB] px-4 py-3 border border-slate-200/70">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                {t('inventory.movementSource')}
+              </p>
+              <p className="mt-1 text-sm font-semibold text-slate-900">{sourceLabel}</p>
+            </div>
+            <div className="rounded-2xl bg-[#F8F9FB] px-4 py-3 border border-slate-200/70">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                {t('inventory.movementRecordedBy')}
+              </p>
+              <p className="mt-1 text-sm font-semibold text-slate-900">
+                {movement.createdByName || '—'}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-[#F8F9FB] px-4 py-3 border border-slate-200/70">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                {t('inventory.movementRecordedAt')}
+              </p>
+              <p className="mt-1 text-sm font-mono text-slate-700">{recordedAtLabel}</p>
+            </div>
+          </div>
+
+          {/* Full Note */}
+          <div className="rounded-2xl bg-[#F8F9FB] px-4 py-3.5 border border-slate-200/70">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+              {t('inventory.movementNoteLabel')}
+            </p>
+            <p className="text-sm text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
+              {isInvoiceRef ? t('inventory.refInvoiceAuto') : movement.note || '—'}
+            </p>
+          </div>
+        </div>
+
+        {/* Footer */}
+        <div className="px-6 py-4 border-t border-slate-200/80 flex items-center justify-end bg-[#F8F9FB]">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-5 py-2.5 rounded-full bg-[#111216] hover:bg-slate-800 text-white text-sm font-semibold cursor-pointer transition-colors"
+          >
+            {t('common.close')}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
 export const InventoryView = React.memo(function InventoryView({
   items,
   movements,
@@ -2376,6 +2728,13 @@ export const InventoryView = React.memo(function InventoryView({
   const [settingUpWallet, setSettingUpWallet] = useState<WalletPresetKey | 'all' | null>(null);
   const [togglingInvoiceId, setTogglingInvoiceId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [viewingMovement, setViewingMovement] = useState<InventoryMovementRecord | null>(null);
+
+  const itemById = useMemo(() => {
+    const map = new Map<string, CatalogItem>();
+    for (const it of items) map.set(it.id, it);
+    return map;
+  }, [items]);
 
   const activeItemFilter = useMemo(() => {
     if (selectedItemFilter === 'all') return 'all';
@@ -3664,26 +4023,34 @@ export const InventoryView = React.memo(function InventoryView({
                             {m.createdByName || '—'}
                           </td>
                           <td className={`py-4 pl-3 pr-3 text-right ${stripedRows ? 'rounded-r-2xl' : ''}`}>
-                            {canManage && !isInvoiceRef ? (
+                            <div className="inline-flex items-center justify-end gap-1.5">
                               <button
                                 type="button"
-                                disabled={deletingId === m.id}
-                                onClick={async () => {
-                                  setDeletingId(m.id);
-                                  try {
-                                    await onDeleteMovement(m);
-                                  } finally {
-                                    setDeletingId(null);
-                                  }
-                                }}
-                                aria-label="Delete stock movement"
-                                className="w-8 h-8 rounded-full bg-red-50 hover:bg-red-100 text-red-600 inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                                onClick={() => setViewingMovement(m)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full bg-[#111216] hover:bg-slate-800 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Eye className="w-3.5 h-3.5" />
+                                {t('common.details')}
                               </button>
-                            ) : (
-                              <span className="text-xs text-slate-300">—</span>
-                            )}
+                              {canManage && !isInvoiceRef && (
+                                <button
+                                  type="button"
+                                  disabled={deletingId === m.id}
+                                  onClick={async () => {
+                                    setDeletingId(m.id);
+                                    try {
+                                      await onDeleteMovement(m);
+                                    } finally {
+                                      setDeletingId(null);
+                                    }
+                                  }}
+                                  aria-label="Delete stock movement"
+                                  className="w-8 h-8 rounded-full bg-red-50 hover:bg-red-100 text-red-600 inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -3701,6 +4068,13 @@ export const InventoryView = React.memo(function InventoryView({
           )}
         </>
       )}
+
+      <MovementDetailsModal
+        movement={viewingMovement}
+        item={viewingMovement ? itemById.get(viewingMovement.itemId) : undefined}
+        currency={currency}
+        onClose={() => setViewingMovement(null)}
+      />
     </div>
   );
 });
