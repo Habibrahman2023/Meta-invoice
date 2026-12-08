@@ -200,6 +200,141 @@ type DeleteTarget =
   | { kind: 'accountingEntry'; item: AccountingEntryRecord }
   | { kind: 'bulkInvoices'; ids: string[] };
 
+type OfflineInvoiceSyncReason = 'create' | 'edit' | 'draft' | 'estimate' | 'deleted';
+
+function roundStockQtyLocal(val: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(n * 100) / 100;
+}
+
+function applyOptimisticInvoiceStockSync(params: {
+  invoiceId: string;
+  prevItems: CatalogItem[];
+  prevMovements: InventoryMovementRecord[];
+  nextDoc: {
+    docType: DocumentType;
+    status: InvoiceStatus;
+    invoiceNumber: string;
+    issueDate: string;
+    lineItems: Array<{ itemId?: string | null; name: string; quantity: number }>;
+  } | null;
+  reason: OfflineInvoiceSyncReason;
+  actor: UserAccount;
+}): { items: CatalogItem[]; movements: InventoryMovementRecord[] } {
+  const { invoiceId, prevItems, prevMovements, nextDoc, reason, actor } = params;
+  const nowIso = new Date().toISOString();
+  const todayYmd = nowIso.slice(0, 10);
+
+  const previouslyDeductedByItem = new Map<string, number>();
+  const fallbackRefByItem = new Map<string, string>();
+  for (const m of prevMovements) {
+    if (m.referenceType !== 'invoice' || m.referenceId !== invoiceId || !m.itemId) continue;
+    previouslyDeductedByItem.set(
+      m.itemId,
+      roundStockQtyLocal((previouslyDeductedByItem.get(m.itemId) || 0) - Number(m.quantityDelta || 0))
+    );
+    if (m.referenceLabel && !fallbackRefByItem.has(m.itemId)) {
+      fallbackRefByItem.set(m.itemId, m.referenceLabel);
+    }
+  }
+
+  const shouldDeduct = Boolean(nextDoc && nextDoc.docType !== 'estimate' && nextDoc.status !== 'draft');
+  const targetByItem = new Map<string, number>();
+  if (shouldDeduct && nextDoc) {
+    for (const li of nextDoc.lineItems) {
+      const iid = typeof li.itemId === 'string' ? li.itemId.trim() : '';
+      const qty = Number(li.quantity || 0);
+      if (!iid || qty <= 0) continue;
+      targetByItem.set(iid, roundStockQtyLocal((targetByItem.get(iid) || 0) + qty));
+    }
+  }
+
+  const allItemIds = Array.from(new Set([...previouslyDeductedByItem.keys(), ...targetByItem.keys()]));
+  if (allItemIds.length === 0) {
+    return { items: prevItems, movements: prevMovements };
+  }
+
+  const itemByIdMap = new Map(prevItems.map((it) => [it.id, it]));
+  const updatedItemMap = new Map<string, CatalogItem>();
+  const addedMovs: InventoryMovementRecord[] = [];
+  const issueYmd = (nextDoc?.issueDate || '').slice(0, 10) || todayYmd;
+
+  for (const itemId of allItemIds) {
+    const prevDeducted = roundStockQtyLocal(previouslyDeductedByItem.get(itemId) || 0);
+    const targetQty = roundStockQtyLocal(targetByItem.get(itemId) || 0);
+    const diffToDeduct = roundStockQtyLocal(targetQty - prevDeducted);
+    if (Math.abs(diffToDeduct) < 0.0001) continue;
+
+    const it = itemByIdMap.get(itemId);
+    if (!it) continue;
+    if (diffToDeduct > 0 && !it.trackStock) continue;
+
+    const quantityDelta = roundStockQtyLocal(-diffToDeduct);
+    const nextQty = roundStockQtyLocal(Number(it.stockQty || 0) + quantityDelta);
+    const unitCost = Number(it.costPrice || 0);
+    const totalCost = roundCurrency(Math.abs(quantityDelta) * unitCost);
+    const movementType = quantityDelta < 0 ? 'sale' : 'return';
+    const refLabel = (nextDoc?.invoiceNumber || '').trim() || fallbackRefByItem.get(itemId) || '';
+    const movDate = quantityDelta < 0 && Math.abs(prevDeducted) < 0.0001 ? issueYmd : todayYmd;
+
+    let note = `Invoice ${refLabel}`.trim();
+    if (quantityDelta < 0) {
+      note =
+        prevDeducted > 0
+          ? `Invoice ${refLabel} Qty Increased (+${diffToDeduct})`.trim()
+          : `Invoice ${refLabel}`.trim();
+    } else if (reason === 'deleted') {
+      note = `Invoice ${refLabel} Deleted (Reversal)`.trim();
+    } else if (reason === 'draft') {
+      note = `Invoice ${refLabel} Reverted to Draft (Reversal)`.trim();
+    } else if (reason === 'estimate') {
+      note = `Invoice ${refLabel} Converted to Estimate (Reversal)`.trim();
+    } else if (targetQty <= 0) {
+      note = `Invoice ${refLabel} Item Removed (Reversal)`.trim();
+    } else {
+      note = `Invoice ${refLabel} Qty Reduced (-${Math.abs(diffToDeduct)})`.trim();
+    }
+
+    updatedItemMap.set(itemId, {
+      ...it,
+      stockQty: nextQty,
+      updatedAt: nowIso,
+    });
+
+    addedMovs.push({
+      id: makeOfflineTempId('mov'),
+      itemId,
+      itemName: it.name,
+      movementType,
+      quantityDelta,
+      unitCost,
+      totalCost,
+      balanceAfter: nextQty,
+      referenceType: 'invoice',
+      referenceId: invoiceId,
+      referenceLabel: refLabel,
+      note,
+      movementDate: movDate,
+      createdByUserId: actor.id,
+      createdByName: actor.name,
+      createdAt: nowIso,
+    });
+  }
+
+  if (addedMovs.length === 0) {
+    return { items: prevItems, movements: prevMovements };
+  }
+
+  const nextItems = prevItems.map((it) => updatedItemMap.get(it.id) || it);
+  const nextMovements = [...addedMovs, ...prevMovements].sort(
+    (a, b) =>
+      (b.movementDate || '').localeCompare(a.movementDate || '') ||
+      (b.createdAt || '').localeCompare(a.createdAt || '')
+  );
+  return { items: nextItems, movements: nextMovements };
+}
+
 function InvoiceWorkspace({
   onClientPortalLogin,
 }: {
@@ -1572,14 +1707,14 @@ function InvoiceWorkspace({
   const handleSaveItem = async (
     data: Omit<CatalogItem, 'id' | 'createdAt'>,
     id?: string,
-    options?: { toastMessage?: string }
+    options?: { toastMessage?: string; skipMovementLog?: boolean }
   ): Promise<CatalogItem | undefined> => {
     if (!user) return undefined;
     try {
       const savedItem =
         user.authMode === 'mobile'
-          ? await apiClient.saveItem(data, id)
-          : await supabaseClient.saveItem(data, id);
+          ? await apiClient.saveItem(data, id, { skipMovementLog: options?.skipMovementLog })
+          : await supabaseClient.saveItem(data, id, { skipMovementLog: options?.skipMovementLog });
       await refreshData();
       void triggerBackgroundSync(user);
       showToast(options?.toastMessage || (id ? t('toast.itemUpdated') : t('toast.itemAdded')));
@@ -1636,6 +1771,30 @@ function InvoiceWorkspace({
           nextVisible ? 'inventory.toastInvoiceVisibleOn' : 'inventory.toastInvoiceVisibleOff',
           { name: item.name }
         ),
+      }
+    );
+  };
+
+  const handleResetItemStockToZero = async (item: CatalogItem) => {
+    if (!user || (user.role !== 'owner' && user.role !== 'manager')) return;
+    await handleSaveItem(
+      {
+        name: item.name,
+        description: item.description,
+        unitPrice: item.unitPrice,
+        unitLabel: item.unitLabel,
+        sku: item.sku || '',
+        category: item.category || '',
+        costPrice: Number(item.costPrice ?? 0),
+        stockQty: 0,
+        lowStockAlert: Number(item.lowStockAlert ?? 5),
+        trackStock: Boolean(item.trackStock),
+        showInInvoice: item.showInInvoice !== false,
+      },
+      item.id,
+      {
+        skipMovementLog: true,
+        toastMessage: t('inventory.toastStockZeroed', { name: item.name }),
       }
     );
   };
@@ -2057,8 +2216,36 @@ function InvoiceWorkspace({
       const nextInvoices = id
         ? invoices.map((inv) => (inv.id === id ? { ...offlineRecord, createdAt: inv.createdAt } : inv))
         : [offlineRecord, ...invoices];
+      const syncReason: OfflineInvoiceSyncReason =
+        offlineStatus === 'draft'
+          ? 'draft'
+          : data.docType === 'estimate'
+            ? 'estimate'
+            : id
+              ? 'edit'
+              : 'create';
+      const optimisticStock = applyOptimisticInvoiceStockSync({
+        invoiceId: nextId,
+        prevItems: itemsRef.current,
+        prevMovements: inventoryMovementsRef.current,
+        nextDoc: {
+          docType: data.docType,
+          status: offlineStatus,
+          invoiceNumber: data.invoiceNumber,
+          issueDate: data.issueDate,
+          lineItems: data.lineItems,
+        },
+        reason: syncReason,
+        actor: user,
+      });
       setInvoices(nextInvoices);
-      persistWorkspaceCache(user, { invoices: nextInvoices });
+      setItems(optimisticStock.items);
+      setInventoryMovements(optimisticStock.movements);
+      persistWorkspaceCache(user, {
+        invoices: nextInvoices,
+        items: optimisticStock.items,
+        inventoryMovements: optimisticStock.movements,
+      });
       await enqueueOfflineOp({
         workspaceKey: cacheKey,
         authMode: user.authMode,
@@ -2077,6 +2264,7 @@ function InvoiceWorkspace({
 
   const handleStatusChange = async (invoiceId: string, status: InvoiceStatus) => {
     if (!user) return;
+    const prevInvoice = invoicesRef.current.find((inv) => inv.id === invoiceId);
     const nextInvoices = invoices.map((inv) => {
       if (inv.id !== invoiceId) return inv;
       const nextPaid =
@@ -2100,12 +2288,13 @@ function InvoiceWorkspace({
           ? await apiClient.updateInvoiceStatus(invoiceId, status)
           : await supabaseClient.updateInvoiceStatus(invoiceId, status);
       if (res?.invoice) {
-        const syncedInvoices = invoices.map((inv) =>
+        const syncedInvoices = invoicesRef.current.map((inv) =>
           inv.id === invoiceId ? res.invoice! : inv
         );
         setInvoices(syncedInvoices);
         persistWorkspaceCache(user, { invoices: syncedInvoices });
       }
+      await refreshData();
       void triggerBackgroundSync(user);
       const statusLabel = t(
         status === 'paid'
@@ -2119,6 +2308,29 @@ function InvoiceWorkspace({
       showToast(t('toast.statusUpdated', { status: statusLabel }));
     } catch (err: any) {
       if (isOfflineNetworkError(err)) {
+        if (prevInvoice) {
+          const optimisticStock = applyOptimisticInvoiceStockSync({
+            invoiceId,
+            prevItems: itemsRef.current,
+            prevMovements: inventoryMovementsRef.current,
+            nextDoc: {
+              docType: prevInvoice.docType,
+              status,
+              invoiceNumber: prevInvoice.invoiceNumber,
+              issueDate: prevInvoice.issueDate,
+              lineItems: prevInvoice.lineItems,
+            },
+            reason: status === 'draft' ? 'draft' : prevInvoice.docType === 'estimate' ? 'estimate' : 'edit',
+            actor: user,
+          });
+          setItems(optimisticStock.items);
+          setInventoryMovements(optimisticStock.movements);
+          persistWorkspaceCache(user, {
+            invoices: nextInvoices,
+            items: optimisticStock.items,
+            inventoryMovements: optimisticStock.movements,
+          });
+        }
         await enqueueOfflineOp({
           workspaceKey: getWorkspaceCacheKey(user),
           authMode: user.authMode,
@@ -2303,6 +2515,7 @@ function InvoiceWorkspace({
     if (!deleteTarget || !user) return;
     setDeleting(true);
     const pendingDeletes: SyncDeletedEntry[] = [];
+    let handledOffline = false;
     const nowIso = new Date().toISOString();
     const cacheKey = getWorkspaceCacheKey(user);
     try {
@@ -2320,6 +2533,7 @@ function InvoiceWorkspace({
           showToast(t('toast.invoiceDeleted'));
         } catch (err: any) {
           if (!isOfflineNetworkError(err)) throw err;
+          handledOffline = true;
           await enqueueOfflineOp({
             workspaceKey: cacheKey,
             authMode: user.authMode,
@@ -2331,10 +2545,29 @@ function InvoiceWorkspace({
         }
         const nextInvoices = invoices.filter((inv) => inv.id !== deleteTarget.item.id);
         setInvoices(nextInvoices);
-        persistWorkspaceCache(user, { invoices: nextInvoices });
+        if (handledOffline) {
+          const optimisticStock = applyOptimisticInvoiceStockSync({
+            invoiceId: deleteTarget.item.id,
+            prevItems: itemsRef.current,
+            prevMovements: inventoryMovementsRef.current,
+            nextDoc: null,
+            reason: 'deleted',
+            actor: user,
+          });
+          setItems(optimisticStock.items);
+          setInventoryMovements(optimisticStock.movements);
+          persistWorkspaceCache(user, {
+            invoices: nextInvoices,
+            items: optimisticStock.items,
+            inventoryMovements: optimisticStock.movements,
+          });
+        } else {
+          persistWorkspaceCache(user, { invoices: nextInvoices });
+        }
         setSelectedInvoiceIds((prev) => prev.filter((id) => id !== deleteTarget.item.id));
       } else if (deleteTarget.kind === 'bulkInvoices') {
         let queuedOffline = false;
+        const offlineDeletedIds: string[] = [];
         for (const id of deleteTarget.ids) {
           try {
             if (user.authMode === 'mobile') await apiClient.deleteInvoice(id);
@@ -2345,6 +2578,8 @@ function InvoiceWorkspace({
           } catch (err: any) {
             if (!isOfflineNetworkError(err)) throw err;
             queuedOffline = true;
+            handledOffline = true;
+            offlineDeletedIds.push(id);
             await enqueueOfflineOp({
               workspaceKey: cacheKey,
               authMode: user.authMode,
@@ -2357,7 +2592,31 @@ function InvoiceWorkspace({
         const idSet = new Set(deleteTarget.ids);
         const nextInvoices = invoices.filter((inv) => !idSet.has(inv.id));
         setInvoices(nextInvoices);
-        persistWorkspaceCache(user, { invoices: nextInvoices });
+        if (offlineDeletedIds.length > 0) {
+          let nextItems = itemsRef.current;
+          let nextMovements = inventoryMovementsRef.current;
+          for (const invId of offlineDeletedIds) {
+            const res = applyOptimisticInvoiceStockSync({
+              invoiceId: invId,
+              prevItems: nextItems,
+              prevMovements: nextMovements,
+              nextDoc: null,
+              reason: 'deleted',
+              actor: user,
+            });
+            nextItems = res.items;
+            nextMovements = res.movements;
+          }
+          setItems(nextItems);
+          setInventoryMovements(nextMovements);
+          persistWorkspaceCache(user, {
+            invoices: nextInvoices,
+            items: nextItems,
+            inventoryMovements: nextMovements,
+          });
+        } else {
+          persistWorkspaceCache(user, { invoices: nextInvoices });
+        }
         setSelectedInvoiceIds([]);
         showToast(queuedOffline ? t('pwa.savedOffline') : t('toast.bulkDeleted', { count: deleteTarget.ids.length }));
       } else if (deleteTarget.kind === 'client') {
@@ -2459,16 +2718,25 @@ function InvoiceWorkspace({
         showToast(t('toast.staffDeleted'));
       } else if (deleteTarget.kind === 'inventoryMovement') {
         const mov = deleteTarget.item;
+        let deletedIds: string[] = [mov.id];
         try {
           if (user.authMode === 'mobile') {
-            await apiClient.deleteInventoryMovement(mov.id);
+            const res = await apiClient.deleteInventoryMovement(mov.id);
+            if (Array.isArray(res?.deletedIds) && res.deletedIds.length > 0) {
+              deletedIds = res.deletedIds;
+            }
           } else {
-            await supabaseClient.deleteInventoryMovement(mov.id);
-            pendingDeletes.push({
-              entityType: 'inventory_movement',
-              entityId: mov.id,
-              deletedAt: nowIso,
-            });
+            const res = await supabaseClient.deleteInventoryMovement(mov.id);
+            if (Array.isArray(res?.deletedIds) && res.deletedIds.length > 0) {
+              deletedIds = res.deletedIds;
+            }
+            for (const delId of deletedIds) {
+              pendingDeletes.push({
+                entityType: 'inventory_movement',
+                entityId: delId,
+                deletedAt: nowIso,
+              });
+            }
             if (mov.referenceType === 'expense' && mov.referenceId) {
               pendingDeletes.push({
                 entityType: 'accounting_entry',
@@ -2480,6 +2748,23 @@ function InvoiceWorkspace({
           showToast(t('inventory.toastMovementDeleted'));
         } catch (err: any) {
           if (!isOfflineNetworkError(err)) throw err;
+          handledOffline = true;
+          if (mov.referenceType === 'invoice' && mov.referenceId && mov.itemId) {
+            const linkedInv = invoicesRef.current.find((inv) => inv.id === mov.referenceId);
+            const isNonDeductible =
+              !linkedInv || linkedInv.status === 'draft' || linkedInv.docType === 'estimate';
+            if (isNonDeductible) {
+              const paired = inventoryMovementsRef.current.filter(
+                (m) =>
+                  m.referenceType === 'invoice' &&
+                  m.referenceId === mov.referenceId &&
+                  m.itemId === mov.itemId
+              );
+              if (paired.length > 0) {
+                deletedIds = paired.map((m) => m.id);
+              }
+            }
+          }
           await enqueueOfflineOp({
             workspaceKey: cacheKey,
             authMode: user.authMode,
@@ -2489,16 +2774,26 @@ function InvoiceWorkspace({
           setPendingSyncCount((c) => c + 1);
           showToast(t('pwa.savedOffline'));
         }
-        const nextMovements = inventoryMovements.filter((m) => m.id !== mov.id);
-        const nextItems = items.map((it) =>
-          it.id === mov.itemId
-            ? {
-                ...it,
-                stockQty: Math.round((Number(it.stockQty ?? 0) - Number(mov.quantityDelta || 0)) * 100) / 100,
-              }
-            : it
+        const delIdSet = new Set(deletedIds);
+        const removedRows = inventoryMovementsRef.current.filter((m) => delIdSet.has(m.id));
+        const combinedDelta = roundStockQtyLocal(
+          removedRows.reduce((sum, m) => sum + Number(m.quantityDelta || 0), 0)
         );
-        const nextEntries = accountingEntries.filter((e) => e.linkedMovementId !== mov.id);
+        const nextMovements = inventoryMovementsRef.current.filter((m) => !delIdSet.has(m.id));
+        const nextItems =
+          Math.abs(combinedDelta) >= 0.0001
+            ? itemsRef.current.map((it) =>
+                it.id === mov.itemId
+                  ? {
+                      ...it,
+                      stockQty: roundStockQtyLocal(Number(it.stockQty ?? 0) - combinedDelta),
+                    }
+                  : it
+              )
+            : itemsRef.current;
+        const nextEntries = accountingEntriesRef.current.filter(
+          (e) => !e.linkedMovementId || !delIdSet.has(e.linkedMovementId)
+        );
         setInventoryMovements(nextMovements);
         setItems(nextItems);
         setAccountingEntries(nextEntries);
@@ -2537,7 +2832,7 @@ function InvoiceWorkspace({
         persistWorkspaceCache(user, { accountingEntries: nextEntries });
       }
       setDeleteTarget(null);
-      if (isOnline) {
+      if (isOnline && !handledOffline) {
         await refreshData();
         void triggerBackgroundSync(user, pendingDeletes);
       }
@@ -3714,6 +4009,7 @@ function InvoiceWorkspace({
               accountingEntries,
             }}
             onNotify={showToast}
+            onResetItemStockToZero={canManage ? handleResetItemStockToZero : undefined}
             onResetAllData={handleResetAllData}
             onOpenSetupGuide={
               isOwner
@@ -3847,7 +4143,20 @@ function InvoiceWorkspace({
             }
             message={
               deleteTarget.kind === 'inventoryMovement'
-                ? t('inventory.deleteMovementConfirm')
+                ? (() => {
+                    const mov = deleteTarget.item;
+                    if (mov.referenceType === 'invoice') {
+                      const linkedInv = mov.referenceId
+                        ? invoices.find((inv) => inv.id === mov.referenceId)
+                        : undefined;
+                      const isNonDeductible =
+                        !linkedInv || linkedInv.status === 'draft' || linkedInv.docType === 'estimate';
+                      return isNonDeductible
+                        ? t('inventory.deleteInvoicePairMovementConfirm')
+                        : t('inventory.deleteInvoiceMovementConfirm');
+                    }
+                    return t('inventory.deleteMovementConfirm');
+                  })()
                 : deleteTarget.kind === 'accountingEntry'
                   ? t('accounting.deleteEntryConfirm')
                   : t('delete.message')

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Cloud,
@@ -1057,6 +1058,7 @@ export function SettingsView({
   mobileToken = null,
   workspacePayload,
   onNotify,
+  onResetItemStockToZero,
   onResetAllData,
   onOpenSetupGuide,
   onLogout,
@@ -1093,6 +1095,7 @@ export function SettingsView({
   mobileToken?: string | null;
   workspacePayload?: Omit<WorkspaceBackupPayload, 'version' | 'exportedAt'>;
   onNotify?: (msg: string, tone?: 'info' | 'error') => void;
+  onResetItemStockToZero?: (item: CatalogItem) => Promise<void>;
   onResetAllData: () => Promise<void>;
   onOpenSetupGuide?: () => void;
   onLogout: () => void;
@@ -1115,6 +1118,24 @@ export function SettingsView({
   );
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
+
+  const trackedItems = useMemo(
+    () => (workspacePayload?.items || []).filter((it) => Boolean(it.trackStock)),
+    [workspacePayload?.items]
+  );
+  const [selectedZeroItemId, setSelectedZeroItemId] = useState<string>('');
+  const [zeroConfirmItem, setZeroConfirmItem] = useState<CatalogItem | null>(null);
+  const [zeroConfirmStep, setZeroConfirmStep] = useState<1 | 2>(1);
+  const [resettingStock, setResettingStock] = useState(false);
+
+  const selectedZeroItem = useMemo(() => {
+    if (trackedItems.length === 0) return null;
+    return (
+      trackedItems.find((it) => it.id === selectedZeroItemId) ||
+      trackedItems.find((it) => Math.abs(Number(it.stockQty ?? 0)) >= 0.0001) ||
+      trackedItems[0]
+    );
+  }, [trackedItems, selectedZeroItemId]);
 
   const [backupMobile, setBackupMobile] = useState(user.mobileNumber || '');
   const [backupPassword, setBackupPassword] = useState('');
@@ -2092,6 +2113,62 @@ export function SettingsView({
         </div>
       )}
 
+      {/* Reset Specific Item Stock to 0 (Manager & Owner — safely tucked inside Settings) */}
+      {isManagerOrOwner && onResetItemStockToZero && trackedItems.length > 0 && (
+        <div className="bg-[#F8F9FB] rounded-3xl border border-slate-200/80 p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+              <RotateCcw className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-sm font-bold text-slate-900">
+                {t('settings.zeroStockTitle')}
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                {t('settings.zeroStockDesc')}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="flex-1 min-w-0">
+              <PrettySelect
+                value={selectedZeroItem?.id || ''}
+                onChange={(val) => setSelectedZeroItemId(val)}
+                ariaLabel={t('settings.zeroStockSelectLabel')}
+                triggerClassName="w-full px-4 py-2.5 rounded-xl bg-white border border-slate-200 hover:border-slate-300 text-sm font-semibold text-slate-900 justify-between"
+                options={trackedItems.map((it) => {
+                  const qty = Math.round(Number(it.stockQty ?? 0) * 100) / 100;
+                  return {
+                    value: it.id,
+                    label: it.name,
+                    sublabel: `${qty} ${it.unitLabel || ''}`.trim(),
+                  };
+                })}
+              />
+            </div>
+            <button
+              type="button"
+              disabled={
+                !selectedZeroItem ||
+                resettingStock ||
+                Math.abs(Number(selectedZeroItem.stockQty ?? 0)) < 0.0001
+              }
+              onClick={() => {
+                if (selectedZeroItem) {
+                  setZeroConfirmStep(1);
+                  setZeroConfirmItem(selectedZeroItem);
+                }
+              }}
+              className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-full bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {t('inventory.zeroStockBtn')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Danger Zone: Reset All Workspace Data (Owner-only, 2-Step Confirmation) */}
       {isOwner && (
         <div className="bg-red-50/60 rounded-3xl border border-red-200/80 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -2110,6 +2187,143 @@ export function SettingsView({
           </button>
         </div>
       )}
+
+      {zeroConfirmItem &&
+        onResetItemStockToZero &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          (() => {
+            const curQty = Math.round(Number(zeroConfirmItem.stockQty ?? 0) * 100) / 100;
+            const unitSuffix = zeroConfirmItem.unitLabel ? ` ${zeroConfirmItem.unitLabel}` : '';
+            const curQtyDisplay = `${curQty}${unitSuffix}`;
+            const closeZeroModal = () => {
+              if (!resettingStock) {
+                setZeroConfirmItem(null);
+                setZeroConfirmStep(1);
+              }
+            };
+            return (
+              <div
+                className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+                onClick={closeZeroModal}
+              >
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-md bg-white rounded-[28px] border border-slate-200/80 shadow-2xl p-6 space-y-4"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <div
+                      className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
+                        zeroConfirmStep === 1
+                          ? 'bg-amber-50 text-amber-600'
+                          : 'bg-rose-100 text-rose-600'
+                      }`}
+                    >
+                      <RotateCcw className="w-5 h-5" />
+                    </div>
+                    <span
+                      className={`px-3 py-1 rounded-full text-[11px] font-bold ${
+                        zeroConfirmStep === 1
+                          ? 'bg-amber-50 text-amber-700'
+                          : 'bg-rose-50 text-rose-700'
+                      }`}
+                    >
+                      {zeroConfirmStep === 1 ? t('reset.step1Badge') : t('reset.step2Badge')}
+                    </span>
+                  </div>
+
+                  {zeroConfirmStep === 1 ? (
+                    <>
+                      <div className="min-w-0">
+                        <h3 className="text-lg font-bold text-slate-900">
+                          {t('inventory.zeroStockConfirmTitle', { name: zeroConfirmItem.name })}
+                        </h3>
+                        <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
+                          {t('inventory.zeroStockConfirm', { name: zeroConfirmItem.name })}
+                        </p>
+                      </div>
+                      <div className="px-4 py-3 rounded-2xl bg-[#F4F5F7] flex items-center justify-between text-xs">
+                        <span className="text-slate-600 font-semibold">
+                          {t('inventory.zeroStockCurrentLabel')}
+                        </span>
+                        <span className="font-mono font-bold tabular-nums text-slate-900">
+                          {curQtyDisplay} → 0{unitSuffix}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-end gap-2.5 pt-2">
+                        <button
+                          type="button"
+                          onClick={closeZeroModal}
+                          className="px-4 py-2.5 rounded-full bg-[#F4F5F7] hover:bg-slate-200 text-slate-700 text-sm font-semibold cursor-pointer transition-colors"
+                        >
+                          {t('common.cancel')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setZeroConfirmStep(2)}
+                          className="px-5 py-2.5 rounded-full bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold cursor-pointer transition-colors"
+                        >
+                          {t('inventory.zeroStockStep1Continue')}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="min-w-0">
+                        <h3 className="text-lg font-bold text-rose-700">
+                          {t('inventory.zeroStockStep2Title')}
+                        </h3>
+                        <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
+                          {t('inventory.zeroStockStep2Desc', {
+                            name: zeroConfirmItem.name,
+                            qty: curQtyDisplay,
+                          })}
+                        </p>
+                      </div>
+                      <div className="px-4 py-3 rounded-2xl bg-rose-50/70 border border-rose-200/80 flex items-center justify-between text-xs">
+                        <span className="text-rose-700 font-semibold">{zeroConfirmItem.name}</span>
+                        <span className="font-mono font-bold tabular-nums text-rose-700">
+                          {curQtyDisplay} → 0{unitSuffix}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-end gap-2.5 pt-2">
+                        <button
+                          type="button"
+                          disabled={resettingStock}
+                          onClick={() => setZeroConfirmStep(1)}
+                          className="px-4 py-2.5 rounded-full bg-[#F4F5F7] hover:bg-slate-200 text-slate-700 text-sm font-semibold cursor-pointer disabled:opacity-50 transition-colors"
+                        >
+                          {t('reset.step2Back')}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={resettingStock}
+                          onClick={async () => {
+                            const target = zeroConfirmItem;
+                            setResettingStock(true);
+                            try {
+                              await onResetItemStockToZero(target);
+                              setZeroConfirmItem(null);
+                              setZeroConfirmStep(1);
+                            } finally {
+                              setResettingStock(false);
+                            }
+                          }}
+                          className="px-5 py-2.5 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50 transition-colors"
+                        >
+                          {resettingStock ? t('common.saving') : t('inventory.zeroStockStep2Confirm')}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })(),
+          document.body
+        )}
 
       <ConfirmResetModal
         open={resetModalOpen}

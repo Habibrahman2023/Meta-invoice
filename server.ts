@@ -597,6 +597,26 @@ function mapAccountingEntryRow(row: any) {
   };
 }
 
+type InvoiceStockSyncReason = 'create' | 'edit' | 'draft' | 'estimate' | 'deleted' | 'sync';
+
+function roundStockQty(val: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(n * 1000) / 1000;
+}
+
+function buildOrphanReversalMovementId(invoiceId: string, itemId: string): string {
+  const input = `${invoiceId}:${itemId}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+  return `mov_orev_${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
 async function syncInvoiceInventoryStock(
   tx: DbClient,
   ownerId: string,
@@ -606,64 +626,93 @@ async function syncInvoiceInventoryStock(
   shouldDeductStock: boolean,
   lineItems: Array<{ itemId?: string | null; quantity: number }>,
   actorUserId: string,
-  actorName: string
+  actorName: string,
+  reason: InvoiceStockSyncReason = 'edit'
 ) {
   const existingMovs = (await tx.all(
-    `SELECT * FROM inventory_movements WHERE user_id = ? AND reference_type = 'invoice' AND reference_id = ?`,
+    `SELECT id, item_id, item_name, quantity_delta, reference_label FROM inventory_movements WHERE user_id = ? AND reference_type = 'invoice' AND reference_id = ?`,
     ownerId,
     invoiceId
-  )) as any[];
+  )) as Array<{
+    id: string;
+    item_id: string | null;
+    item_name: string | null;
+    quantity_delta: number;
+    reference_label: string | null;
+  }>;
 
+  const previouslyDeductedByItem = new Map<string, number>();
+  const fallbackRefByItem = new Map<string, string>();
   for (const mov of existingMovs) {
-    const revertDelta = -Number(mov.quantity_delta || 0);
-    if (revertDelta !== 0 && mov.item_id) {
-      const itemRow = (await tx.get(
-        `SELECT id, stock_qty FROM catalog_items WHERE id = ? AND user_id = ?`,
-        mov.item_id,
-        ownerId
-      )) as { id: string; stock_qty: number } | undefined;
-      if (itemRow) {
-        const restored = Math.round((Number(itemRow.stock_qty || 0) + revertDelta) * 1000) / 1000;
-        await tx.run(
-          `UPDATE catalog_items SET stock_qty = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?`,
-          restored,
-          itemRow.id,
-          ownerId
-        );
-      }
+    if (!mov.item_id) continue;
+    previouslyDeductedByItem.set(
+      mov.item_id,
+      roundStockQty((previouslyDeductedByItem.get(mov.item_id) || 0) - Number(mov.quantity_delta || 0))
+    );
+    if (mov.reference_label && !fallbackRefByItem.has(mov.item_id)) {
+      fallbackRefByItem.set(mov.item_id, mov.reference_label);
     }
   }
 
-  await tx.run(
-    `DELETE FROM inventory_movements WHERE user_id = ? AND reference_type = 'invoice' AND reference_id = ?`,
-    ownerId,
-    invoiceId
-  );
-
-  if (!shouldDeductStock) return;
-
-  const qtyByItem = new Map<string, number>();
-  for (const li of lineItems) {
-    const iid = typeof li.itemId === 'string' ? li.itemId.trim() : '';
-    if (!iid) continue;
-    qtyByItem.set(iid, (qtyByItem.get(iid) || 0) + Number(li.quantity || 0));
+  const targetByItem = new Map<string, number>();
+  if (shouldDeductStock) {
+    for (const li of lineItems) {
+      const iid = typeof li.itemId === 'string' ? li.itemId.trim() : '';
+      const qty = Number(li.quantity || 0);
+      if (!iid || qty <= 0) continue;
+      targetByItem.set(iid, roundStockQty((targetByItem.get(iid) || 0) + qty));
+    }
   }
-  if (qtyByItem.size === 0) return;
 
-  const movementDate = cleanStr(issueDate, 20) || new Date().toISOString().slice(0, 10);
-  for (const [itemId, qty] of qtyByItem.entries()) {
-    if (qty <= 0) continue;
+  const allItemIds = new Set<string>([
+    ...previouslyDeductedByItem.keys(),
+    ...targetByItem.keys(),
+  ]);
+  if (allItemIds.size === 0) return;
+
+  const todayYmd = new Date().toISOString().slice(0, 10);
+  const issueYmd = cleanStr(issueDate, 20) || todayYmd;
+
+  for (const itemId of allItemIds) {
+    const prevDeducted = roundStockQty(previouslyDeductedByItem.get(itemId) || 0);
+    const targetQty = roundStockQty(targetByItem.get(itemId) || 0);
+    const diffToDeduct = roundStockQty(targetQty - prevDeducted);
+    if (Math.abs(diffToDeduct) < 0.0001) continue;
+
     const itemRow = (await tx.get(
       `SELECT * FROM catalog_items WHERE id = ? AND user_id = ?`,
       itemId,
       ownerId
     )) as any;
-    if (!itemRow || !Number(itemRow.track_stock || 0)) continue;
+    if (!itemRow) continue;
+    if (diffToDeduct > 0 && !Number(itemRow.track_stock || 0)) continue;
 
+    const quantityDelta = roundStockQty(-diffToDeduct);
     const currentStock = Number(itemRow.stock_qty || 0);
-    const nextBalance = Math.round((currentStock - qty) * 1000) / 1000;
+    const nextBalance = roundStockQty(currentStock + quantityDelta);
     const unitCost = Number(itemRow.cost_price || 0);
-    const totalCost = roundMoney(qty * unitCost);
+    const totalCost = roundMoney(Math.abs(quantityDelta) * unitCost);
+    const movementType = quantityDelta < 0 ? 'sale' : 'return';
+    const refLabel = invoiceNumber || fallbackRefByItem.get(itemId) || '';
+    const movDate = quantityDelta < 0 && Math.abs(prevDeducted) < 0.0001 ? issueYmd : todayYmd;
+
+    let note = `Invoice ${refLabel}`.trim();
+    if (quantityDelta < 0) {
+      note =
+        prevDeducted > 0
+          ? `Invoice ${refLabel} Qty Increased (+${diffToDeduct})`.trim()
+          : `Invoice ${refLabel}`.trim();
+    } else if (reason === 'deleted') {
+      note = `Invoice ${refLabel} Deleted (Reversal)`.trim();
+    } else if (reason === 'draft') {
+      note = `Invoice ${refLabel} Reverted to Draft (Reversal)`.trim();
+    } else if (reason === 'estimate') {
+      note = `Invoice ${refLabel} Converted to Estimate (Reversal)`.trim();
+    } else if (targetQty <= 0) {
+      note = `Invoice ${refLabel} Item Removed (Reversal)`.trim();
+    } else {
+      note = `Invoice ${refLabel} Qty Reduced (-${Math.abs(diffToDeduct)})`.trim();
+    }
 
     await tx.run(
       `UPDATE catalog_items SET stock_qty = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?`,
@@ -676,23 +725,176 @@ async function syncInvoiceInventoryStock(
         id, user_id, item_id, item_name, movement_type, quantity_delta, unit_cost, total_cost,
         balance_after, reference_type, reference_id, reference_label, note, movement_date,
         created_by_user_id, created_by_name
-      ) VALUES (?, ?, ?, ?, 'sale', ?, ?, ?, ?, 'invoice', ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'invoice', ?, ?, ?, ?, ?, ?)`,
       generateId('mov'),
       ownerId,
       itemId,
       itemRow.name || '',
-      -qty,
+      movementType,
+      quantityDelta,
       unitCost,
       totalCost,
       nextBalance,
       invoiceId,
-      invoiceNumber,
-      `Invoice ${invoiceNumber}`,
-      movementDate,
+      refLabel,
+      note,
+      movDate,
       actorUserId,
       actorName
     );
   }
+}
+
+async function findOrphanedInvoiceMovements(client: DbClient, ownerId: string) {
+  const [invRows, movRows] = await Promise.all([
+    client.all('SELECT id, invoice_number, doc_type, status FROM invoices WHERE user_id = ?', ownerId) as Promise<
+      Array<{ id: string; invoice_number: string | null; doc_type: string | null; status: string | null }>
+    >,
+    client.all(
+      `SELECT id, item_id, item_name, quantity_delta, reference_id, reference_label
+       FROM inventory_movements
+       WHERE user_id = ? AND reference_type = 'invoice'`,
+      ownerId
+    ) as Promise<
+      Array<{
+        id: string;
+        item_id: string | null;
+        item_name: string | null;
+        quantity_delta: number;
+        reference_id: string | null;
+        reference_label: string | null;
+      }>
+    >,
+  ]);
+
+  const invById = new Map(invRows.map((r) => [r.id, r]));
+  const existingMovIds = new Set(movRows.map((m) => m.id));
+  const grouped = new Map<
+    string,
+    {
+      invoiceId: string;
+      itemId: string;
+      itemName: string;
+      refLabel: string;
+      netDelta: number;
+      inv?: { id: string; invoice_number: string | null; doc_type: string | null; status: string | null };
+    }
+  >();
+
+  for (const m of movRows) {
+    const refId = typeof m.reference_id === 'string' ? m.reference_id.trim() : '';
+    const itemId = typeof m.item_id === 'string' ? m.item_id.trim() : '';
+    if (!refId || !itemId) continue;
+    const key = `${refId}\u0000${itemId}`;
+    const inv = invById.get(refId);
+    const prev = grouped.get(key) || {
+      invoiceId: refId,
+      itemId,
+      itemName: m.item_name || '',
+      refLabel: inv?.invoice_number || m.reference_label || '',
+      netDelta: 0,
+      inv,
+    };
+    prev.netDelta = roundStockQty(prev.netDelta + Number(m.quantity_delta || 0));
+    if (!prev.refLabel && m.reference_label) prev.refLabel = m.reference_label;
+    if (!prev.itemName && m.item_name) prev.itemName = m.item_name;
+    grouped.set(key, prev);
+  }
+
+  const orphans: Array<{
+    invoiceId: string;
+    itemId: string;
+    itemName: string;
+    refLabel: string;
+    restoreQty: number;
+    reasonKind: 'deleted' | 'draft' | 'estimate';
+  }> = [];
+
+  for (const g of grouped.values()) {
+    const isOrphanOrNonDeductible =
+      !g.inv || g.inv.status === 'draft' || g.inv.doc_type === 'estimate';
+    if (!isOrphanOrNonDeductible || g.netDelta >= -0.0001) continue;
+    orphans.push({
+      invoiceId: g.invoiceId,
+      itemId: g.itemId,
+      itemName: g.itemName,
+      refLabel: g.refLabel,
+      restoreQty: roundStockQty(Math.abs(g.netDelta)),
+      reasonKind: !g.inv ? 'deleted' : g.inv.doc_type === 'estimate' ? 'estimate' : 'draft',
+    });
+  }
+
+  return { orphans, existingMovIds };
+}
+
+async function reconcileOrphanedInvoiceMovements(
+  tx: DbClient,
+  ownerId: string,
+  actorUserId: string,
+  actorName: string
+): Promise<number> {
+  const { orphans, existingMovIds } = await findOrphanedInvoiceMovements(tx, ownerId);
+  if (orphans.length === 0) return 0;
+
+  const todayYmd = new Date().toISOString().slice(0, 10);
+  let reconciled = 0;
+
+  for (const orph of orphans) {
+    const itemRow = (await tx.get(
+      `SELECT id, name, stock_qty, cost_price FROM catalog_items WHERE id = ? AND user_id = ?`,
+      orph.itemId,
+      ownerId
+    )) as any;
+    if (!itemRow) continue;
+
+    const nextBalance = roundStockQty(Number(itemRow.stock_qty || 0) + orph.restoreQty);
+    const unitCost = Number(itemRow.cost_price || 0);
+    const totalCost = roundMoney(orph.restoreQty * unitCost);
+    const baseDetId = buildOrphanReversalMovementId(orph.invoiceId, orph.itemId);
+    const movId = existingMovIds.has(baseDetId) ? generateId('mov') : baseDetId;
+    existingMovIds.add(movId);
+
+    const note =
+      orph.reasonKind === 'deleted'
+        ? `Invoice ${orph.refLabel} Deleted (Auto Reversal)`.trim()
+        : orph.reasonKind === 'estimate'
+          ? `Invoice ${orph.refLabel} Estimate (Auto Reversal)`.trim()
+          : `Invoice ${orph.refLabel} Draft (Auto Reversal)`.trim();
+
+    const insRes = await tx.run(
+      `INSERT INTO inventory_movements (
+        id, user_id, item_id, item_name, movement_type, quantity_delta, unit_cost, total_cost,
+        balance_after, reference_type, reference_id, reference_label, note, movement_date,
+        created_by_user_id, created_by_name
+      ) VALUES (?, ?, ?, ?, 'return', ?, ?, ?, ?, 'invoice', ?, ?, ?, ?, ?, ?)
+      ON CONFLICT DO NOTHING`,
+      movId,
+      ownerId,
+      orph.itemId,
+      itemRow.name || orph.itemName || '',
+      orph.restoreQty,
+      unitCost,
+      totalCost,
+      nextBalance,
+      orph.invoiceId,
+      orph.refLabel,
+      note,
+      todayYmd,
+      actorUserId,
+      actorName
+    );
+    if (insRes.changes > 0) {
+      await tx.run(
+        `UPDATE catalog_items SET stock_qty = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?`,
+        nextBalance,
+        orph.itemId,
+        ownerId
+      );
+      reconciled += 1;
+    }
+  }
+
+  return reconciled;
 }
 
 function mapInvoicePaymentRow(row: any) {
@@ -1683,6 +1885,8 @@ async function startServer() {
     let pushedToServer = 0;
 
     await db.transaction(async (tx) => {
+      const deferredInvoiceDeletes: Array<{ entityId: string; delTs: string }> = [];
+
       // 1. Apply incoming deletion tombstones (strictly respecting RBAC)
       for (const del of inDeleted) {
         const entityType = cleanStr(del?.entityType, 24);
@@ -1699,19 +1903,8 @@ async function startServer() {
           if (!canManage) continue;
           const existingInv = await tx.get('SELECT * FROM invoices WHERE id = ? AND user_id = ?', entityId, ownerId);
           if (existingInv && canUserAccessInvoiceRow(actingUser, existingInv)) {
-            await syncInvoiceInventoryStock(
-              tx,
-              ownerId,
-              entityId,
-              existingInv.invoice_number || '',
-              existingInv.issue_date || '',
-              false,
-              [],
-              actingUser.id,
-              actingUser.name
-            );
-            await tx.run('DELETE FROM invoices WHERE id = ? AND user_id = ?', entityId, ownerId);
             await recordTombstone(ownerId, 'invoice', entityId, delTs, tx);
+            deferredInvoiceDeletes.push({ entityId, delTs });
           }
         } else if (entityType === 'item' && canManage) {
           await tx.run('DELETE FROM catalog_items WHERE id = ? AND user_id = ?', entityId, ownerId);
@@ -1730,7 +1923,7 @@ async function startServer() {
           }
         } else if (entityType === 'inventory_movement' && canManage) {
           await tx.run(
-            `DELETE FROM inventory_movements WHERE id = ? AND user_id = ? AND reference_type != 'invoice'`,
+            `DELETE FROM inventory_movements WHERE id = ? AND user_id = ?`,
             entityId,
             ownerId
           );
@@ -2309,6 +2502,34 @@ async function startServer() {
           }
         }
       }
+
+      // 10. Execute deferred invoice deletions AFTER merging movements so existing cloud reversals are preserved without duplication
+      for (const delInv of deferredInvoiceDeletes) {
+        const existingInv = (await tx.get(
+          'SELECT * FROM invoices WHERE id = ? AND user_id = ?',
+          delInv.entityId,
+          ownerId
+        )) as any;
+        if (existingInv && canUserAccessInvoiceRow(actingUser, existingInv)) {
+          await syncInvoiceInventoryStock(
+            tx,
+            ownerId,
+            delInv.entityId,
+            existingInv.invoice_number || '',
+            existingInv.issue_date || '',
+            false,
+            [],
+            actingUser.id,
+            actingUser.name,
+            'deleted'
+          );
+          await tx.run('DELETE FROM invoices WHERE id = ? AND user_id = ?', delInv.entityId, ownerId);
+          await recordTombstone(ownerId, 'invoice', delInv.entityId, delInv.delTs, tx);
+        }
+      }
+
+      // 11. Heal any orphaned or draft/estimate invoice movements that still carry un-reverted deductions
+      await reconcileOrphanedInvoiceMovements(tx, ownerId, actingUser.id, actingUser.name);
     });
 
     // Return canonical merged server state
@@ -3083,7 +3304,8 @@ async function startServer() {
         ownerId
       );
 
-      if (trackStock && req.body?.stockQty !== undefined && Math.abs(delta) > 0.0001) {
+      const skipMovementLog = Boolean(req.body?.skipMovementLog);
+      if (!skipMovementLog && trackStock && req.body?.stockQty !== undefined && Math.abs(delta) > 0.0001) {
         await tx.run(
           `INSERT INTO inventory_movements (
              id, user_id, item_id, item_name, movement_type, quantity_delta, unit_cost, total_cost,
@@ -3448,24 +3670,47 @@ async function startServer() {
       ownerId
     )) as any;
     if (!existing) {
-      return res.json({ ok: true });
-    }
-    if (existing.reference_type === 'invoice') {
-      return res.status(400).json({
-        error: 'Invoice stock movements are automatically managed by their linked invoice.',
-      });
+      return res.json({ ok: true, item: null, deletedIds: [movementId] });
     }
 
+    let rowsToDelete: any[] = [existing];
+    if (existing.reference_type === 'invoice' && existing.reference_id && existing.item_id) {
+      const linkedInv = (await db.get(
+        'SELECT id, doc_type, status FROM invoices WHERE id = ? AND user_id = ?',
+        existing.reference_id,
+        ownerId
+      )) as { id: string; doc_type: string | null; status: string | null } | undefined;
+      const isNonDeductible =
+        !linkedInv || linkedInv.status === 'draft' || linkedInv.doc_type === 'estimate';
+      if (isNonDeductible) {
+        const pairedRows = (await db.all(
+          `SELECT * FROM inventory_movements
+           WHERE user_id = ? AND reference_type = 'invoice' AND reference_id = ? AND item_id = ?`,
+          ownerId,
+          existing.reference_id,
+          existing.item_id
+        )) as any[];
+        if (pairedRows.length > 0) {
+          rowsToDelete = pairedRows;
+        }
+      }
+    }
+
+    const deletedIds = rowsToDelete.map((r) => String(r.id));
+
     await db.transaction(async (tx) => {
-      const revertDelta = -Number(existing.quantity_delta || 0);
-      if (revertDelta !== 0 && existing.item_id) {
+      const combinedDelta = roundStockQty(
+        rowsToDelete.reduce((sum, r) => sum + Number(r.quantity_delta || 0), 0)
+      );
+      const revertDelta = roundStockQty(-combinedDelta);
+      if (Math.abs(revertDelta) >= 0.0001 && existing.item_id) {
         const itemRow = (await tx.get(
           'SELECT id, stock_qty FROM catalog_items WHERE id = ? AND user_id = ?',
           existing.item_id,
           ownerId
         )) as { id: string; stock_qty: number } | undefined;
         if (itemRow) {
-          const nextStock = Math.round((Number(itemRow.stock_qty || 0) + revertDelta) * 1000) / 1000;
+          const nextStock = roundStockQty(Number(itemRow.stock_qty || 0) + revertDelta);
           await tx.run(
             `UPDATE catalog_items SET stock_qty = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?`,
             nextStock,
@@ -3474,23 +3719,29 @@ async function startServer() {
           );
         }
       }
-      await tx.run('DELETE FROM inventory_movements WHERE id = ? AND user_id = ?', movementId, ownerId);
-      const linkedAcc = (await tx.all(
-        'SELECT id FROM accounting_entries WHERE linked_movement_id = ? AND user_id = ?',
-        movementId,
-        ownerId
-      )) as Array<{ id: string }>;
-      if (linkedAcc.length > 0) {
+      for (const row of rowsToDelete) {
         await tx.run(
-          'DELETE FROM accounting_entries WHERE linked_movement_id = ? AND user_id = ?',
-          movementId,
+          'DELETE FROM inventory_movements WHERE id = ? AND user_id = ?',
+          row.id,
           ownerId
         );
-        for (const a of linkedAcc) {
-          await recordTombstone(ownerId, 'accounting_entry', a.id, undefined, tx);
+        const linkedAcc = (await tx.all(
+          'SELECT id FROM accounting_entries WHERE linked_movement_id = ? AND user_id = ?',
+          row.id,
+          ownerId
+        )) as Array<{ id: string }>;
+        if (linkedAcc.length > 0) {
+          await tx.run(
+            'DELETE FROM accounting_entries WHERE linked_movement_id = ? AND user_id = ?',
+            row.id,
+            ownerId
+          );
+          for (const a of linkedAcc) {
+            await recordTombstone(ownerId, 'accounting_entry', a.id, undefined, tx);
+          }
         }
+        await recordTombstone(ownerId, 'inventory_movement', row.id, undefined, tx);
       }
-      await recordTombstone(ownerId, 'inventory_movement', movementId, undefined, tx);
     });
 
     const updatedItem = existing.item_id
@@ -3500,6 +3751,7 @@ async function startServer() {
     return res.json({
       ok: true,
       item: updatedItem ? mapItemRow(updatedItem) : null,
+      deletedIds,
     });
   });
 
@@ -3742,6 +3994,18 @@ async function startServer() {
     const canManage = req.user!.role === 'owner' || req.user!.role === 'manager';
     const serverTime = new Date().toISOString();
 
+    const orphanCheck = await findOrphanedInvoiceMovements(db, ownerId);
+    if (orphanCheck.orphans.length > 0) {
+      await db.transaction(async (tx) => {
+        await reconcileOrphanedInvoiceMovements(
+          tx,
+          ownerId,
+          req.user!.id,
+          req.user!.name || ''
+        );
+      });
+    }
+
     const rawSinceDays = Number(req.query?.sinceDays);
     const sinceDays =
       Number.isFinite(rawSinceDays) && rawSinceDays > 0 ? Math.min(3650, Math.round(rawSinceDays)) : 0;
@@ -3856,6 +4120,25 @@ async function startServer() {
     // 5-second safety overlap window handles second-level SQLite/Postgres timestamp precision cleanly
     const overlapMs = Math.max(0, sinceMs - 5000);
     const sinceSpace = new Date(overlapMs).toISOString().slice(0, 19).replace('T', ' ');
+
+    const invTombCheck = await db.get<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM sync_tombstones WHERE owner_id = ? AND entity_type = 'invoice' AND deleted_at >= ?`,
+      ownerId,
+      sinceSpace
+    );
+    if (Number(invTombCheck?.cnt || 0) > 0) {
+      const orphanCheck = await findOrphanedInvoiceMovements(db, ownerId);
+      if (orphanCheck.orphans.length > 0) {
+        await db.transaction(async (tx) => {
+          await reconcileOrphanedInvoiceMovements(
+            tx,
+            ownerId,
+            req.user!.id,
+            req.user!.name || ''
+          );
+        });
+      }
+    }
 
     const [
       profileRows,
@@ -4110,7 +4393,8 @@ async function startServer() {
         docType === 'invoice' && derivedStatus !== 'draft',
         cleanedItems,
         req.user!.id,
-        req.user!.name || ''
+        req.user!.name || '',
+        derivedStatus === 'draft' ? 'draft' : docType === 'estimate' ? 'estimate' : 'create'
       );
     });
 
@@ -4292,7 +4576,8 @@ async function startServer() {
         docType === 'invoice' && nextStatus !== 'draft',
         cleanedItems,
         req.user!.id,
-        req.user!.name || ''
+        req.user!.name || '',
+        nextStatus === 'draft' ? 'draft' : docType === 'estimate' ? 'estimate' : 'edit'
       );
     });
 
@@ -4402,7 +4687,8 @@ async function startServer() {
         existing.doc_type !== 'estimate' && nextStatus !== 'draft',
         lineRowsForStock.map((l) => ({ itemId: l.item_id || null, quantity: Number(l.quantity || 0) })),
         req.user!.id,
-        req.user!.name || ''
+        req.user!.name || '',
+        nextStatus === 'draft' ? 'draft' : existing.doc_type === 'estimate' ? 'estimate' : 'edit'
       );
     });
 
@@ -4599,7 +4885,8 @@ async function startServer() {
         false,
         [],
         req.user!.id,
-        req.user!.name || ''
+        req.user!.name || '',
+        'deleted'
       );
       await tx.run('DELETE FROM invoices WHERE id = ? AND user_id = ?', invoiceId, ownerId);
       await recordTombstone(ownerId, 'invoice', invoiceId, undefined, tx);

@@ -20,7 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import type { InventoryAdjustmentInput, InventoryTransferInput } from '../lib/dataService';
-import { useLanguage } from '../lib/i18n';
+import { TranslationKey, useLanguage } from '../lib/i18n';
 import {
   CatalogItem,
   CURRENCY_META,
@@ -2388,6 +2388,41 @@ function parseBinancePurchaseNote(note: string | undefined): ParsedBinancePurcha
   };
 }
 
+function formatInvoiceMovementNote(
+  note: string | undefined,
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string
+): string {
+  const trimmed = (note || '').trim();
+  if (!trimmed) return t('inventory.refInvoiceAuto');
+  if (/Deleted\s*\(Auto Reversal\)/i.test(trimmed)) {
+    return t('inventory.noteInvoiceDeletedAuto');
+  }
+  if (/Deleted\s*\(Reversal\)/i.test(trimmed)) {
+    return t('inventory.noteInvoiceDeletedReversal');
+  }
+  if (/Reverted to Draft/i.test(trimmed)) {
+    return t('inventory.noteInvoiceDraftReversal');
+  }
+  if (/Converted to Estimate/i.test(trimmed)) {
+    return t('inventory.noteInvoiceEstimateReversal');
+  }
+  if (/Item Removed/i.test(trimmed)) {
+    return t('inventory.noteInvoiceItemRemoved');
+  }
+  const incMatch = trimmed.match(/Qty Increased\s*\(\+?([\d.]+)\)/i);
+  if (incMatch) {
+    return t('inventory.noteInvoiceQtyIncreased', { qty: incMatch[1] });
+  }
+  const redMatch = trimmed.match(/Qty Reduced\s*\(-?([\d.]+)\)/i);
+  if (redMatch) {
+    return t('inventory.noteInvoiceQtyReduced', { qty: redMatch[1] });
+  }
+  if (/^Invoice\b/i.test(trimmed)) {
+    return t('inventory.refInvoiceAuto');
+  }
+  return trimmed;
+}
+
 function MovementDetailsModal({
   movement,
   item,
@@ -2439,7 +2474,9 @@ function MovementDetailsModal({
 
   const sourceLabel =
     movement.referenceType === 'invoice'
-      ? t('inventory.movementSourceInvoice')
+      ? movement.movementType === 'return'
+        ? t('inventory.movementSourceInvoiceReversal')
+        : t('inventory.movementSourceInvoice')
       : movement.referenceType === 'expense'
         ? t('inventory.movementSourceExpense')
         : t('inventory.movementSourceManual');
@@ -2664,7 +2701,7 @@ function MovementDetailsModal({
               {t('inventory.movementNoteLabel')}
             </p>
             <p className="text-sm text-slate-800 whitespace-pre-wrap break-words leading-relaxed">
-              {isInvoiceRef ? t('inventory.refInvoiceAuto') : movement.note || '—'}
+              {isInvoiceRef ? formatInvoiceMovementNote(movement.note, t) : movement.note || '—'}
             </p>
           </div>
         </div>
@@ -4016,7 +4053,7 @@ export const InventoryView = React.memo(function InventoryView({
                               </span>
                             )}
                             <span className="block text-xs text-slate-500 truncate">
-                              {isInvoiceRef ? t('inventory.refInvoiceAuto') : m.note || '—'}
+                              {isInvoiceRef ? formatInvoiceMovementNote(m.note, t) : m.note || '—'}
                             </span>
                           </td>
                           <td className="py-4 px-3 text-xs text-slate-500 whitespace-nowrap">
@@ -4032,7 +4069,7 @@ export const InventoryView = React.memo(function InventoryView({
                                 <Eye className="w-3.5 h-3.5" />
                                 {t('common.details')}
                               </button>
-                              {canManage && !isInvoiceRef && (
+                              {canManage && (
                                 <button
                                   type="button"
                                   disabled={deletingId === m.id}
@@ -4044,8 +4081,9 @@ export const InventoryView = React.memo(function InventoryView({
                                       setDeletingId(null);
                                     }
                                   }}
-                                  aria-label="Delete stock movement"
-                                  className="w-8 h-8 rounded-full bg-red-50 hover:bg-red-100 text-red-600 inline-flex items-center justify-center cursor-pointer disabled:opacity-50"
+                                  title={t('common.delete')}
+                                  aria-label={t('common.delete')}
+                                  className="w-8 h-8 rounded-full bg-red-50 hover:bg-red-100 text-red-600 inline-flex items-center justify-center cursor-pointer disabled:opacity-50 transition-colors"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>

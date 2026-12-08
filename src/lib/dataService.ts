@@ -96,6 +96,26 @@ const VALID_ACCOUNTING_ENTRY_TYPES = new Set<AccountingEntryType>([
   'drawing',
 ]);
 
+type InvoiceStockSyncReason = 'create' | 'edit' | 'draft' | 'estimate' | 'deleted' | 'sync';
+
+function roundStockQty(val: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(n * 1000) / 1000;
+}
+
+function buildOrphanReversalMovementId(invoiceId: string, itemId: string): string {
+  const input = `${invoiceId}:${itemId}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+  return `mov_orev_${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
 function mapSupabaseMovementRow(row: any): InventoryMovementRecord {
   const movementType = VALID_MOVEMENT_TYPES.has(row?.movement_type)
     ? (row.movement_type as InventoryMovementType)
@@ -703,11 +723,17 @@ export class ApiClient {
     await this.request(`/api/clients/${id}`, { method: 'DELETE' });
   }
 
-  async saveItem(input: Omit<CatalogItem, 'id' | 'createdAt'>, id?: string) {
+  async saveItem(
+    input: Omit<CatalogItem, 'id' | 'createdAt'>,
+    id?: string,
+    options?: { skipMovementLog?: boolean }
+  ) {
     if (id) {
       const res = await this.request<{ item: CatalogItem }>(`/api/items/${id}`, {
         method: 'PUT',
-        body: JSON.stringify(input),
+        body: JSON.stringify(
+          options?.skipMovementLog ? { ...input, skipMovementLog: true } : input
+        ),
       });
       return res.item;
     }
@@ -759,8 +785,10 @@ export class ApiClient {
     });
   }
 
-  async deleteInventoryMovement(id: string): Promise<{ ok: boolean; item: CatalogItem | null }> {
-    return this.request<{ ok: boolean; item: CatalogItem | null }>(
+  async deleteInventoryMovement(
+    id: string
+  ): Promise<{ ok: boolean; item: CatalogItem | null; deletedIds?: string[] }> {
+    return this.request<{ ok: boolean; item: CatalogItem | null; deletedIds?: string[] }>(
       `/api/inventory/movements/${encodeURIComponent(id)}`,
       { method: 'DELETE' }
     );
@@ -1027,6 +1055,11 @@ export class SupabaseClient {
   private userRole: UserRole = 'owner';
   private userDataScope: DataScope = 'all';
   private userDisplayName = '';
+  private orphanReconcilePromise: Promise<{
+    items: CatalogItem[];
+    movements: InventoryMovementRecord[];
+    reconciled: number;
+  } | null> | null = null;
 
   private async getSessionUser() {
     const { data, error } = await supabase.auth.getUser();
@@ -1565,12 +1598,27 @@ export class SupabaseClient {
         ? accRes.data.map(mapSupabaseAccountingRow)
         : [];
 
+    let finalItems = items;
+    let finalMovements = inventoryMovements;
+
+    if (!isOwnScopeStaff && finalMovements.length > 0) {
+      const reconciled = await this.reconcileOrphanedInvoiceMovements(
+        invoices,
+        finalMovements,
+        finalItems
+      ).catch(() => null);
+      if (reconciled) {
+        finalItems = reconciled.items;
+        finalMovements = reconciled.movements;
+      }
+    }
+
     return {
       profiles,
       clients,
-      items,
+      items: finalItems,
       invoices,
-      inventoryMovements,
+      inventoryMovements: finalMovements,
       accountingEntries,
     };
   }
@@ -1660,7 +1708,11 @@ export class SupabaseClient {
     if (error) handleSupabaseError(error, OperationType.DELETE, `clients/${id}`);
   }
 
-  async saveItem(input: Omit<CatalogItem, 'id' | 'createdAt'>, id?: string): Promise<CatalogItem> {
+  async saveItem(
+    input: Omit<CatalogItem, 'id' | 'createdAt'>,
+    id?: string,
+    options?: { skipMovementLog?: boolean }
+  ): Promise<CatalogItem> {
     const uid = this.targetOwnerId;
     const actorUid = this.uid;
     const creatorName = clampString(this.userDisplayName || '', 120);
@@ -1738,7 +1790,7 @@ export class SupabaseClient {
     const stockDelta = hadExisting
       ? Math.round((clean.stockQty - prevStock) * 100) / 100
       : Math.round(clean.stockQty * 100) / 100;
-    if (clean.trackStock && Math.abs(stockDelta) > 0.0001) {
+    if (!options?.skipMovementLog && clean.trackStock && Math.abs(stockDelta) > 0.0001) {
       await supabase.from('inventory_movements').insert({
         id: createClientSideId('mov'),
         user_id: uid,
@@ -2153,7 +2205,9 @@ export class SupabaseClient {
     };
   }
 
-  async deleteInventoryMovement(id: string): Promise<{ ok: boolean; item: CatalogItem | null }> {
+  async deleteInventoryMovement(
+    id: string
+  ): Promise<{ ok: boolean; item: CatalogItem | null; deletedIds?: string[] }> {
     const ownerId = this.targetOwnerId;
     const nowIso = new Date().toISOString();
     const { data: mov, error: movErr } = await supabase
@@ -2165,12 +2219,38 @@ export class SupabaseClient {
     if (movErr || !mov) {
       handleSupabaseError(movErr || new Error('Movement not found'), OperationType.GET, `inventory_movements/${id}`);
     }
-    if (mov.reference_type === 'invoice') {
-      throw new Error('Invoice stock movements are managed automatically with the invoice.');
+
+    let rowsToDelete: any[] = [mov];
+    if (mov.reference_type === 'invoice' && mov.reference_id && mov.item_id) {
+      const { data: linkedInv } = await supabase
+        .from('invoices')
+        .select('id, doc_type, status')
+        .eq('id', mov.reference_id)
+        .eq('user_id', ownerId)
+        .maybeSingle();
+      const isNonDeductible =
+        !linkedInv || linkedInv.status === 'draft' || linkedInv.doc_type === 'estimate';
+      if (isNonDeductible) {
+        const { data: pairedRows } = await supabase
+          .from('inventory_movements')
+          .select('*')
+          .eq('user_id', ownerId)
+          .eq('reference_type', 'invoice')
+          .eq('reference_id', mov.reference_id)
+          .eq('item_id', mov.item_id);
+        if (pairedRows && pairedRows.length > 0) {
+          rowsToDelete = pairedRows;
+        }
+      }
     }
 
+    const deletedIds = rowsToDelete.map((r: any) => String(r.id));
+    const combinedDelta = roundStockQty(
+      rowsToDelete.reduce((sum: number, r: any) => sum + Number(r.quantity_delta || 0), 0)
+    );
+
     let updatedItem: CatalogItem | null = null;
-    if (mov.item_id) {
+    if (mov.item_id && Math.abs(combinedDelta) >= 0.0001) {
       const { data: it } = await supabase
         .from('items')
         .select('*')
@@ -2178,7 +2258,7 @@ export class SupabaseClient {
         .eq('user_id', ownerId)
         .maybeSingle();
       if (it) {
-        const revertedStock = Math.round((Number(it.stock_qty || 0) - Number(mov.quantity_delta || 0)) * 100) / 100;
+        const revertedStock = roundStockQty(Number(it.stock_qty || 0) - combinedDelta);
         await supabase
           .from('items')
           .update({ stock_qty: revertedStock, updated_at: nowIso })
@@ -2205,15 +2285,19 @@ export class SupabaseClient {
       }
     }
 
-    await supabase.from('accounting_entries').delete().eq('linked_movement_id', id).eq('user_id', ownerId);
+    await supabase
+      .from('accounting_entries')
+      .delete()
+      .in('linked_movement_id', deletedIds)
+      .eq('user_id', ownerId);
     const { error: delErr } = await supabase
       .from('inventory_movements')
       .delete()
-      .eq('id', id)
+      .in('id', deletedIds)
       .eq('user_id', ownerId);
     if (delErr) handleSupabaseError(delErr, OperationType.DELETE, `inventory_movements/${id}`);
 
-    return { ok: true, item: updatedItem };
+    return { ok: true, item: updatedItem, deletedIds };
   }
 
   async listAccountingEntries(): Promise<AccountingEntryRecord[]> {
@@ -2310,95 +2394,353 @@ export class SupabaseClient {
       invoiceNumber: string;
       issueDate: string;
       lineItems: Array<{ itemId?: string | null; name: string; quantity: number }>;
-    } | null
+    } | null,
+    reason: InvoiceStockSyncReason = 'edit'
   ) {
     const ownerId = this.targetOwnerId;
     const actorUid = this.uid;
     const creatorName = clampString(this.userDisplayName || '', 120);
     const nowIso = new Date().toISOString();
+    const todayYmd = nowIso.slice(0, 10);
 
     const { data: prevMovs } = await supabase
       .from('inventory_movements')
-      .select('id, item_id, quantity_delta')
+      .select('id, item_id, item_name, quantity_delta, reference_label')
       .eq('user_id', ownerId)
       .eq('reference_type', 'invoice')
       .eq('reference_id', invoiceId);
 
-    if (Array.isArray(prevMovs) && prevMovs.length > 0) {
-      const revertByItem = new Map<string, number>();
-      for (const m of prevMovs) {
-        if (!m.item_id) continue;
-        revertByItem.set(m.item_id, (revertByItem.get(m.item_id) || 0) - Number(m.quantity_delta || 0));
+    const previouslyDeductedByItem = new Map<string, number>();
+    const fallbackRefByItem = new Map<string, string>();
+    for (const m of prevMovs || []) {
+      if (!m.item_id) continue;
+      previouslyDeductedByItem.set(
+        m.item_id,
+        roundStockQty((previouslyDeductedByItem.get(m.item_id) || 0) - Number(m.quantity_delta || 0))
+      );
+      if (m.reference_label && !fallbackRefByItem.has(m.item_id)) {
+        fallbackRefByItem.set(m.item_id, m.reference_label);
       }
-      for (const [itemId, revDelta] of revertByItem.entries()) {
-        if (Math.abs(revDelta) < 0.0001) continue;
-        const { data: it } = await supabase
-          .from('items')
-          .select('stock_qty')
-          .eq('id', itemId)
-          .eq('user_id', ownerId)
-          .maybeSingle();
-        if (it) {
-          const nextQty = Math.round((Number(it.stock_qty || 0) + revDelta) * 100) / 100;
-          await supabase.from('items').update({ stock_qty: nextQty, updated_at: nowIso }).eq('id', itemId);
-        }
+    }
+
+    const shouldDeduct = Boolean(
+      nextDoc && nextDoc.docType !== 'estimate' && nextDoc.status !== 'draft'
+    );
+    const targetByItem = new Map<string, number>();
+    if (shouldDeduct && nextDoc) {
+      for (const li of nextDoc.lineItems) {
+        const iid = typeof li.itemId === 'string' ? li.itemId.trim() : '';
+        const qty = Number(li.quantity || 0);
+        if (!iid || qty <= 0) continue;
+        targetByItem.set(iid, roundStockQty((targetByItem.get(iid) || 0) + qty));
       }
-      await supabase
-        .from('inventory_movements')
-        .delete()
-        .eq('user_id', ownerId)
-        .eq('reference_type', 'invoice')
-        .eq('reference_id', invoiceId);
     }
 
-    if (!nextDoc || nextDoc.docType !== 'invoice' || nextDoc.status === 'draft') {
-      return;
-    }
+    const allItemIds = Array.from(
+      new Set<string>([...previouslyDeductedByItem.keys(), ...targetByItem.keys()])
+    );
+    if (allItemIds.length === 0) return;
 
-    const qtyByItem = new Map<string, number>();
-    for (const li of nextDoc.lineItems) {
-      if (!li.itemId) continue;
-      qtyByItem.set(li.itemId, (qtyByItem.get(li.itemId) || 0) + Number(li.quantity || 0));
-    }
-    if (qtyByItem.size === 0) return;
-
-    const itemIds = Array.from(qtyByItem.keys());
-    const { data: trackedItems } = await supabase
+    const { data: catalogRows } = await supabase
       .from('items')
       .select('id, name, cost_price, stock_qty, track_stock')
       .eq('user_id', ownerId)
-      .in('id', itemIds);
+      .in('id', allItemIds);
+    const itemMap = new Map((catalogRows || []).map((it: any) => [it.id, it]));
 
+    const issueYmd = clampString(nextDoc?.issueDate || '', 20) || todayYmd;
     const newMovs: any[] = [];
-    for (const it of trackedItems || []) {
-      if (!it.track_stock) continue;
-      const qty = Math.round((qtyByItem.get(it.id) || 0) * 100) / 100;
-      if (qty <= 0) continue;
-      const nextQty = Math.round((Number(it.stock_qty || 0) - qty) * 100) / 100;
-      await supabase.from('items').update({ stock_qty: nextQty, updated_at: nowIso }).eq('id', it.id);
+
+    for (const itemId of allItemIds) {
+      const prevDeducted = roundStockQty(previouslyDeductedByItem.get(itemId) || 0);
+      const targetQty = roundStockQty(targetByItem.get(itemId) || 0);
+      const diffToDeduct = roundStockQty(targetQty - prevDeducted);
+      if (Math.abs(diffToDeduct) < 0.0001) continue;
+
+      const it = itemMap.get(itemId);
+      if (!it) continue;
+      if (diffToDeduct > 0 && !it.track_stock) continue;
+
+      const quantityDelta = roundStockQty(-diffToDeduct);
+      const nextQty = roundStockQty(Number(it.stock_qty || 0) + quantityDelta);
+      const unitCost = Number(it.cost_price || 0);
+      const totalCost = roundMoney(Math.abs(quantityDelta) * unitCost);
+      const movementType: InventoryMovementType = quantityDelta < 0 ? 'sale' : 'return';
+      const refLabel =
+        (nextDoc?.invoiceNumber || '').trim() || fallbackRefByItem.get(itemId) || '';
+      const movDate = quantityDelta < 0 && Math.abs(prevDeducted) < 0.0001 ? issueYmd : todayYmd;
+
+      let note = `Invoice ${refLabel}`.trim();
+      if (quantityDelta < 0) {
+        note =
+          prevDeducted > 0
+            ? `Invoice ${refLabel} Qty Increased (+${diffToDeduct})`.trim()
+            : `Invoice ${refLabel}`.trim();
+      } else if (reason === 'deleted') {
+        note = `Invoice ${refLabel} Deleted (Reversal)`.trim();
+      } else if (reason === 'draft') {
+        note = `Invoice ${refLabel} Reverted to Draft (Reversal)`.trim();
+      } else if (reason === 'estimate') {
+        note = `Invoice ${refLabel} Converted to Estimate (Reversal)`.trim();
+      } else if (targetQty <= 0) {
+        note = `Invoice ${refLabel} Item Removed (Reversal)`.trim();
+      } else {
+        note = `Invoice ${refLabel} Qty Reduced (-${Math.abs(diffToDeduct)})`.trim();
+      }
+
+      await supabase
+        .from('items')
+        .update({ stock_qty: nextQty, updated_at: nowIso })
+        .eq('id', itemId);
+
       newMovs.push({
         id: createClientSideId('mov'),
         user_id: ownerId,
-        item_id: it.id,
+        item_id: itemId,
         item_name: it.name,
-        movement_type: 'sale',
-        quantity_delta: -qty,
-        unit_cost: Number(it.cost_price || 0),
-        total_cost: roundMoney(qty * Number(it.cost_price || 0)),
+        movement_type: movementType,
+        quantity_delta: quantityDelta,
+        unit_cost: unitCost,
+        total_cost: totalCost,
         balance_after: nextQty,
         reference_type: 'invoice',
         reference_id: invoiceId,
-        reference_label: nextDoc.invoiceNumber,
-        note: `Invoice ${nextDoc.invoiceNumber}`,
-        movement_date: nextDoc.issueDate || nowIso.slice(0, 10),
+        reference_label: refLabel,
+        note,
+        movement_date: movDate,
         created_by_uid: actorUid,
         created_by_name: creatorName,
         created_at: nowIso,
       });
     }
+
     if (newMovs.length > 0) {
       await supabase.from('inventory_movements').insert(newMovs);
     }
+  }
+
+  private async reconcileOrphanedInvoiceMovements(
+    preloadedInvoices?: InvoiceRecord[],
+    preloadedMovements?: InventoryMovementRecord[],
+    preloadedItems?: CatalogItem[]
+  ): Promise<{ items: CatalogItem[]; movements: InventoryMovementRecord[]; reconciled: number } | null> {
+    if (this.userRole !== 'owner' && this.userDataScope === 'own') {
+      return null;
+    }
+    if (this.orphanReconcilePromise) {
+      return this.orphanReconcilePromise;
+    }
+    const run = this.runReconcileOrphanedInvoiceMovements(
+      preloadedInvoices,
+      preloadedMovements,
+      preloadedItems
+    );
+    this.orphanReconcilePromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.orphanReconcilePromise === run) {
+        this.orphanReconcilePromise = null;
+      }
+    }
+  }
+
+  private async runReconcileOrphanedInvoiceMovements(
+    preloadedInvoices?: InvoiceRecord[],
+    preloadedMovements?: InventoryMovementRecord[],
+    preloadedItems?: CatalogItem[]
+  ): Promise<{ items: CatalogItem[]; movements: InventoryMovementRecord[]; reconciled: number } | null> {
+    const ownerId = this.targetOwnerId;
+    const actorUid = this.uid;
+    const creatorName = clampString(this.userDisplayName || '', 120);
+
+    let invoicesList = preloadedInvoices;
+    let movementsList = preloadedMovements;
+    let itemsList = preloadedItems;
+
+    if (!invoicesList || !movementsList || !itemsList) {
+      const [invRes, movRes, itRes] = await Promise.all([
+        supabase.from('invoices').select('id, invoice_number, doc_type, status').eq('user_id', ownerId),
+        supabase
+          .from('inventory_movements')
+          .select('*')
+          .eq('user_id', ownerId)
+          .eq('reference_type', 'invoice'),
+        supabase.from('items').select('*').eq('user_id', ownerId),
+      ]);
+      if (invRes.error || movRes.error || itRes.error) return null;
+      invoicesList = (invRes.data || []).map((v: any) => ({
+        id: v.id,
+        invoiceNumber: v.invoice_number,
+        docType: v.doc_type as DocumentType,
+        status: v.status as InvoiceStatus,
+      })) as InvoiceRecord[];
+      movementsList = (movRes.data || []).map(mapSupabaseMovementRow);
+      itemsList = (itRes.data || []).map((v: any) => ({
+        id: v.id,
+        name: v.name,
+        description: v.description || '',
+        unitPrice: Number(v.unit_price || 0),
+        unitLabel: v.unit_label || 'Unit',
+        sku: v.sku || '',
+        category: v.category || '',
+        costPrice: Number(v.cost_price || 0),
+        stockQty: Number(v.stock_qty || 0),
+        lowStockAlert: Number(v.low_stock_alert ?? 5),
+        trackStock: Boolean(v.track_stock),
+        showInInvoice:
+          v.show_in_invoice === undefined || v.show_in_invoice === null
+            ? true
+            : Boolean(v.show_in_invoice),
+        createdAt: v.created_at || new Date().toISOString(),
+        updatedAt: v.updated_at || v.created_at || new Date().toISOString(),
+      }));
+    }
+
+    const invById = new Map(invoicesList.map((inv) => [inv.id, inv]));
+    const existingMovIds = new Set(movementsList.map((m) => m.id));
+    const grouped = new Map<
+      string,
+      {
+        invoiceId: string;
+        itemId: string;
+        itemName: string;
+        refLabel: string;
+        netDelta: number;
+        inv?: InvoiceRecord;
+      }
+    >();
+
+    for (const m of movementsList) {
+      if (m.referenceType !== 'invoice') continue;
+      const refId = (m.referenceId || '').trim();
+      const itemId = (m.itemId || '').trim();
+      if (!refId || !itemId) continue;
+      const key = `${refId}\u0000${itemId}`;
+      const inv = invById.get(refId);
+      const prev = grouped.get(key) || {
+        invoiceId: refId,
+        itemId,
+        itemName: m.itemName || '',
+        refLabel: inv?.invoiceNumber || m.referenceLabel || '',
+        netDelta: 0,
+        inv,
+      };
+      prev.netDelta = roundStockQty(prev.netDelta + Number(m.quantityDelta || 0));
+      if (!prev.refLabel && m.referenceLabel) prev.refLabel = m.referenceLabel;
+      if (!prev.itemName && m.itemName) prev.itemName = m.itemName;
+      grouped.set(key, prev);
+    }
+
+    const orphans: Array<{
+      invoiceId: string;
+      itemId: string;
+      itemName: string;
+      refLabel: string;
+      restoreQty: number;
+      reasonKind: 'deleted' | 'draft' | 'estimate';
+    }> = [];
+
+    for (const g of grouped.values()) {
+      const isNonDeductible = !g.inv || g.inv.status === 'draft' || g.inv.docType === 'estimate';
+      if (!isNonDeductible || g.netDelta >= -0.0001) continue;
+      orphans.push({
+        invoiceId: g.invoiceId,
+        itemId: g.itemId,
+        itemName: g.itemName,
+        refLabel: g.refLabel,
+        restoreQty: roundStockQty(Math.abs(g.netDelta)),
+        reasonKind: !g.inv ? 'deleted' : g.inv.docType === 'estimate' ? 'estimate' : 'draft',
+      });
+    }
+
+    if (orphans.length === 0) return null;
+
+    const nowIso = new Date().toISOString();
+    const todayYmd = nowIso.slice(0, 10);
+    const itemsCopy = itemsList.map((it) => ({ ...it }));
+    const itemCopyById = new Map(itemsCopy.map((it) => [it.id, it]));
+    const addedMovs: InventoryMovementRecord[] = [];
+
+    for (const orph of orphans) {
+      const it = itemCopyById.get(orph.itemId);
+      if (!it) continue;
+
+      const nextQty = roundStockQty(Number(it.stockQty || 0) + orph.restoreQty);
+      const unitCost = Number(it.costPrice || 0);
+      const totalCost = roundMoney(orph.restoreQty * unitCost);
+      const baseDetId = buildOrphanReversalMovementId(orph.invoiceId, orph.itemId);
+      const movId = existingMovIds.has(baseDetId) ? createClientSideId('mov') : baseDetId;
+      existingMovIds.add(movId);
+
+      const note =
+        orph.reasonKind === 'deleted'
+          ? `Invoice ${orph.refLabel} Deleted (Auto Reversal)`.trim()
+          : orph.reasonKind === 'estimate'
+            ? `Invoice ${orph.refLabel} Estimate (Auto Reversal)`.trim()
+            : `Invoice ${orph.refLabel} Draft (Auto Reversal)`.trim();
+
+      const movPayload = {
+        id: movId,
+        user_id: ownerId,
+        item_id: orph.itemId,
+        item_name: it.name || orph.itemName || '',
+        movement_type: 'return',
+        quantity_delta: orph.restoreQty,
+        unit_cost: unitCost,
+        total_cost: totalCost,
+        balance_after: nextQty,
+        reference_type: 'invoice',
+        reference_id: orph.invoiceId,
+        reference_label: orph.refLabel,
+        note,
+        movement_date: todayYmd,
+        created_by_uid: actorUid,
+        created_by_name: creatorName,
+        created_at: nowIso,
+      };
+
+      // Insert first with NO conflict overwrite so concurrent tabs/syncs can never double-credit stock_qty
+      const { error: insErr } = await supabase.from('inventory_movements').insert(movPayload);
+      if (insErr) continue;
+
+      const { error: updErr } = await supabase
+        .from('items')
+        .update({ stock_qty: nextQty, updated_at: nowIso })
+        .eq('id', orph.itemId)
+        .eq('user_id', ownerId);
+      if (updErr) continue;
+
+      it.stockQty = nextQty;
+      it.updatedAt = nowIso;
+
+      addedMovs.push({
+        id: movId,
+        itemId: orph.itemId,
+        itemName: it.name || orph.itemName || '',
+        movementType: 'return',
+        quantityDelta: orph.restoreQty,
+        unitCost,
+        totalCost,
+        balanceAfter: nextQty,
+        referenceType: 'invoice',
+        referenceId: orph.invoiceId,
+        referenceLabel: orph.refLabel,
+        note,
+        movementDate: todayYmd,
+        createdByUserId: actorUid,
+        createdByName: creatorName,
+        createdAt: nowIso,
+      });
+    }
+
+    if (addedMovs.length === 0) return null;
+
+    return {
+      items: itemsCopy,
+      movements: [...addedMovs, ...movementsList],
+      reconciled: addedMovs.length,
+    };
   }
 
   async saveInvoice(input: InvoiceInput, id?: string): Promise<InvoiceRecord> {
@@ -2565,13 +2907,23 @@ export class SupabaseClient {
       if (linesErr) handleSupabaseError(linesErr, OperationType.WRITE, 'invoice_line_items');
     }
 
-    await this.syncInvoiceInventoryStock(invoiceId, {
-      docType: headerReturn.docType,
-      status: derivedStatus,
-      invoiceNumber: headerReturn.invoiceNumber,
-      issueDate: headerReturn.issueDate,
-      lineItems: cleanedLines,
-    }).catch(() => {});
+    await this.syncInvoiceInventoryStock(
+      invoiceId,
+      {
+        docType: headerReturn.docType,
+        status: derivedStatus,
+        invoiceNumber: headerReturn.invoiceNumber,
+        issueDate: headerReturn.issueDate,
+        lineItems: cleanedLines,
+      },
+      derivedStatus === 'draft'
+        ? 'draft'
+        : headerReturn.docType === 'estimate'
+          ? 'estimate'
+          : id
+            ? 'edit'
+            : 'create'
+    ).catch(() => {});
 
     if (paidAmount > 0 && existingPayments.length === 0 && derivedStatus !== 'draft') {
       const payId = createClientSideId('pay');
@@ -2770,13 +3122,21 @@ export class SupabaseClient {
     if (error) handleSupabaseError(error, OperationType.UPDATE, `invoices/${id}`);
 
     const updated = await this.fetchSingleSupabaseInvoice(id);
-    await this.syncInvoiceInventoryStock(id, {
-      docType: updated.docType,
-      status: updated.status,
-      invoiceNumber: updated.invoiceNumber,
-      issueDate: updated.issueDate,
-      lineItems: updated.lineItems,
-    }).catch(() => {});
+    await this.syncInvoiceInventoryStock(
+      id,
+      {
+        docType: updated.docType,
+        status: updated.status,
+        invoiceNumber: updated.invoiceNumber,
+        issueDate: updated.issueDate,
+        lineItems: updated.lineItems,
+      },
+      nextStatus === 'draft'
+        ? 'draft'
+        : updated.docType === 'estimate'
+          ? 'estimate'
+          : 'edit'
+    ).catch(() => {});
     return { ok: true, status: nextStatus, invoice: updated };
   }
 
@@ -2920,7 +3280,7 @@ export class SupabaseClient {
   }
 
   async deleteInvoice(id: string) {
-    await this.syncInvoiceInventoryStock(id, null).catch(() => {});
+    await this.syncInvoiceInventoryStock(id, null, 'deleted').catch(() => {});
     const { error } = await supabase.from('invoices').delete().eq('id', id);
     if (error) handleSupabaseError(error, OperationType.DELETE, `invoices/${id}`);
   }
@@ -3865,18 +4225,10 @@ export class SupabaseClient {
     }
 
     const delInvoices = serverData.serverDeleted.filter((d) => d.entityType === 'invoice');
-    const delOthers = serverData.serverDeleted.filter((d) => d.entityType !== 'invoice');
-
-    if (canManage) {
-      for (const del of delInvoices) {
-        const existing = cloudInvoices.get(del.entityId);
-        if (!existing) continue;
-        if (parseIsoMs(del.deletedAt) > parseIsoMs(existing.updatedAt || existing.createdAt) + CLOCK_SKEW_MS) {
-          await this.deleteInvoice(del.entityId).catch(() => {});
-          deletedFromCloud += 1;
-        }
-      }
-    }
+    const delMovements = serverData.serverDeleted.filter((d) => d.entityType === 'inventory_movement');
+    const delOthers = serverData.serverDeleted.filter(
+      (d) => d.entityType !== 'invoice' && d.entityType !== 'inventory_movement'
+    );
 
     if (canManage) {
       for (const m of serverData.inventoryMovements || []) {
@@ -3913,6 +4265,27 @@ export class SupabaseClient {
           }
         }
       }
+
+      for (const del of delMovements) {
+        const existing = cloudMovements.get(del.entityId);
+        const delMs = parseIsoMs(del.deletedAt);
+        if (existing && delMs >= parseIsoMs(existing.createdAt) - CLOCK_SKEW_MS) {
+          await supabase.from('inventory_movements').delete().eq('id', del.entityId);
+          cloudMovements.delete(del.entityId);
+          deletedFromCloud += 1;
+        }
+      }
+
+      for (const del of delInvoices) {
+        const existing = cloudInvoices.get(del.entityId);
+        if (!existing) continue;
+        if (parseIsoMs(del.deletedAt) > parseIsoMs(existing.updatedAt || existing.createdAt) + CLOCK_SKEW_MS) {
+          await this.deleteInvoice(del.entityId).catch(() => {});
+          deletedFromCloud += 1;
+        }
+      }
+
+      await this.reconcileOrphanedInvoiceMovements().catch(() => null);
 
       for (const a of serverData.accountingEntries || []) {
         const existing = cloudAccounting.get(a.id);
@@ -3971,12 +4344,6 @@ export class SupabaseClient {
         const existing = cloudStaff.get(del.entityId);
         if (existing && delMs > parseIsoMs(existing.updatedAt || existing.createdAt) + CLOCK_SKEW_MS) {
           await this.deleteStaff(del.entityId).catch(() => {});
-          deletedFromCloud += 1;
-        }
-      } else if (del.entityType === 'inventory_movement' && canManage) {
-        const existing = cloudMovements.get(del.entityId);
-        if (existing && delMs > parseIsoMs(existing.createdAt) + CLOCK_SKEW_MS) {
-          await supabase.from('inventory_movements').delete().eq('id', del.entityId);
           deletedFromCloud += 1;
         }
       } else if (del.entityType === 'accounting_entry' && canManage) {
