@@ -150,6 +150,8 @@ export function AuthScreen({
         setClientLookupAttempted(true);
         if (res.matches.length === 0) {
           setError(t('clientPortal.errNoMatch'));
+        } else if (res.matches.length === 1) {
+          await handleSelectClientBusiness(res.matches[0]);
         }
       } catch (err: any) {
         const isNetworkErr =

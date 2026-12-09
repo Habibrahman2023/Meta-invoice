@@ -5036,63 +5036,43 @@ async function startServer() {
   async function findClientPortalMatches(targetPhone: string): Promise<RawClientPortalMatch[]> {
     const matches: RawClientPortalMatch[] = [];
     const seenKeys = new Set<string>();
+    const normText = (value: string) =>
+      String(value || '')
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, ' ');
 
     const pushMatch = (m: RawClientPortalMatch) => {
-      const dedupeKey = `${m.ownerId}:${m.clientId}`;
-      if (seenKeys.has(dedupeKey)) return;
-      seenKeys.add(dedupeKey);
+      const ownerClientKey = `oc:${m.ownerId}:${m.clientId}`;
+      const clientIdKey = m.clientId ? `cid:${m.clientId.trim().toLowerCase()}` : '';
+      const normBizName = normText(m.businessName);
+      const normBizPhone = normalizeClientPhoneForMatch(m.businessPhone || '');
+      const normClientName = normText(m.clientName);
+      const identityKey = normBizName
+        ? `biz:${normBizName}|${normBizPhone}|${normClientName}`
+        : '';
+
+      if (
+        seenKeys.has(ownerClientKey) ||
+        (clientIdKey && seenKeys.has(clientIdKey)) ||
+        (identityKey && seenKeys.has(identityKey))
+      ) {
+        return;
+      }
+
+      seenKeys.add(ownerClientKey);
+      if (clientIdKey) seenKeys.add(clientIdKey);
+      if (identityKey) seenKeys.add(identityKey);
       matches.push(m);
     };
 
-    // 1. Check Supabase Postgres public schema if active
+    // 1. Check Supabase Postgres public schema first (primary cloud source)
     const pgMatches = await findSupabasePgClientPortalMatches(targetPhone);
     for (const m of pgMatches) {
       pushMatch(m);
     }
 
-    // 2. Check local / primary app database
-    try {
-      const localClients = await db.all<any>(
-        `SELECT id, user_id, name, address, phone_number FROM clients WHERE phone_number IS NOT NULL AND phone_number <> ''`
-      );
-      const matchedLocal = localClients.filter(
-        (c) => normalizeClientPhoneForMatch(c.phone_number || '') === targetPhone
-      );
-      if (matchedLocal.length > 0) {
-        const ownerIds = Array.from(new Set(matchedLocal.map((c) => String(c.user_id || '')).filter(Boolean)));
-        const profByOwner = new Map<string, any>();
-        const userByOwner = new Map<string, any>();
-        for (const oid of ownerIds) {
-          const [prof, usr] = await Promise.all([
-            db.get<any>(
-              `SELECT name, address, phone_number FROM business_profiles WHERE user_id = ? ORDER BY created_at ASC LIMIT 1`,
-              oid
-            ),
-            db.get<any>(`SELECT name FROM users WHERE id = ? LIMIT 1`, oid),
-          ]);
-          if (prof) profByOwner.set(oid, prof);
-          if (usr) userByOwner.set(oid, usr);
-        }
-        for (const c of matchedLocal) {
-          const oid = String(c.user_id || '');
-          const prof = profByOwner.get(oid);
-          const usr = userByOwner.get(oid);
-          pushMatch({
-            source: 'local',
-            ownerId: oid,
-            clientId: String(c.id),
-            clientName: String(c.name || ''),
-            businessName: String(prof?.name || usr?.name || 'Business'),
-            businessAddress: String(prof?.address || ''),
-            businessPhone: String(prof?.phone_number || ''),
-          });
-        }
-      }
-    } catch {
-      // Ignore local lookup error if table unavailable
-    }
-
-    // 3. Fallback to Supabase Admin REST API when Postgres direct pool isn't active
+    // 2. Check Supabase Admin REST API when direct Postgres pool isn't active (cloud priority over local mirror)
     if (pgMatches.length === 0) {
       const admin = getSupabaseAdminClient();
       if (admin) {
@@ -5137,6 +5117,48 @@ async function startServer() {
           // Ignore Supabase REST fallback error
         }
       }
+    }
+
+    // 3. Check local / primary app database (deduplicated against cloud records)
+    try {
+      const localClients = await db.all<any>(
+        `SELECT id, user_id, name, address, phone_number FROM clients WHERE phone_number IS NOT NULL AND phone_number <> ''`
+      );
+      const matchedLocal = localClients.filter(
+        (c) => normalizeClientPhoneForMatch(c.phone_number || '') === targetPhone
+      );
+      if (matchedLocal.length > 0) {
+        const ownerIds = Array.from(new Set(matchedLocal.map((c) => String(c.user_id || '')).filter(Boolean)));
+        const profByOwner = new Map<string, any>();
+        const userByOwner = new Map<string, any>();
+        for (const oid of ownerIds) {
+          const [prof, usr] = await Promise.all([
+            db.get<any>(
+              `SELECT name, address, phone_number FROM business_profiles WHERE user_id = ? ORDER BY created_at ASC LIMIT 1`,
+              oid
+            ),
+            db.get<any>(`SELECT name FROM users WHERE id = ? LIMIT 1`, oid),
+          ]);
+          if (prof) profByOwner.set(oid, prof);
+          if (usr) userByOwner.set(oid, usr);
+        }
+        for (const c of matchedLocal) {
+          const oid = String(c.user_id || '');
+          const prof = profByOwner.get(oid);
+          const usr = userByOwner.get(oid);
+          pushMatch({
+            source: 'local',
+            ownerId: oid,
+            clientId: String(c.id),
+            clientName: String(c.name || ''),
+            businessName: String(prof?.name || usr?.name || 'Business'),
+            businessAddress: String(prof?.address || ''),
+            businessPhone: String(prof?.phone_number || ''),
+          });
+        }
+      }
+    } catch {
+      // Ignore local lookup error if table unavailable
     }
 
     return matches;

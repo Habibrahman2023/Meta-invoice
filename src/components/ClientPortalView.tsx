@@ -127,6 +127,8 @@ export function ClientPortalView({
       setLookupAttempted(true);
       if (res.matches.length === 0) {
         setAuthError(t('clientPortal.errNoMatch'));
+      } else if (res.matches.length === 1) {
+        await handleSelectBusiness(res.matches[0]);
       }
     } catch (err: any) {
       setAuthError(err?.message || t('clientPortal.errNoMatch'));
