@@ -1,5 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Eye, FileText, Package, Pencil, Plus, Trash2 } from 'lucide-react';
+import {
+  ArrowLeft,
+  Eye,
+  FileText,
+  Layers,
+  Package,
+  Pencil,
+  Plus,
+  Receipt,
+  StickyNote,
+  Trash2,
+} from 'lucide-react';
 import {
   BusinessProfile,
   CatalogItem,
@@ -445,24 +456,35 @@ export function InvoiceBuilderModal({
   return (
     <div className="space-y-5 lg:space-y-6 pb-4">
       {/* Full-Page Header */}
-      <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
+      <header className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-blue-200/70 dark:border-blue-500/20">
         <div className="flex items-center gap-3 flex-wrap">
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#F4F5F7] hover:bg-slate-200/80 text-slate-700 text-xs sm:text-sm font-semibold transition-colors cursor-pointer shrink-0"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#F4F5F7] hover:bg-blue-50 dark:hover:bg-blue-500/15 text-slate-700 hover:text-[#1677FF] border border-transparent hover:border-blue-200 dark:hover:border-blue-500/30 text-xs sm:text-sm font-semibold transition-colors cursor-pointer shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
             <span>{t('common.back')}</span>
           </button>
 
-          <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
-            {editingInvoice
-              ? t('builder.editTitle')
-              : docType === 'estimate'
-                ? t('builder.createEstimate')
-                : t('builder.createInvoice')}
-          </h1>
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`w-9 h-9 rounded-xl flex items-center justify-center text-white shadow-sm shrink-0 ${
+                docType === 'estimate'
+                  ? 'bg-gradient-to-br from-violet-600 to-fuchsia-600 shadow-violet-500/25'
+                  : 'bg-gradient-to-br from-[#1677FF] to-indigo-600 shadow-blue-500/25'
+              }`}
+            >
+              <Receipt className="w-4 h-4" />
+            </span>
+            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
+              {editingInvoice
+                ? t('builder.editTitle')
+                : docType === 'estimate'
+                  ? t('builder.createEstimate')
+                  : t('builder.createInvoice')}
+            </h1>
+          </div>
 
           <div
             data-segmented="true"
@@ -535,7 +557,7 @@ export function InvoiceBuilderModal({
                 type="button"
                 disabled={saving}
                 onClick={() => void submitDocument('draft')}
-                className="px-4 py-2 rounded-full bg-slate-800 hover:bg-slate-900 disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                className="px-4 py-2 rounded-full bg-amber-50 hover:bg-amber-100/80 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 border border-amber-200 dark:border-amber-500/35 disabled:opacity-60 text-amber-800 dark:text-amber-300 text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
               >
                 {t('builder.saveAsDraft')}
               </button>
@@ -544,7 +566,7 @@ export function InvoiceBuilderModal({
               type="submit"
               form="invoice-builder-form"
               disabled={saving}
-              className="px-5 py-2 rounded-full bg-[#1677FF] hover:bg-[#0E63E0] disabled:opacity-60 text-white text-sm font-semibold transition-colors shadow-xs cursor-pointer whitespace-nowrap"
+              className="px-5 py-2 rounded-full bg-gradient-to-r from-[#1677FF] to-indigo-600 hover:from-[#0E63E0] hover:to-indigo-700 disabled:opacity-60 text-white text-sm font-semibold transition-all shadow-md shadow-blue-500/25 cursor-pointer whitespace-nowrap"
             >
               {saving
                 ? t('common.saving')
@@ -575,11 +597,11 @@ export function InvoiceBuilderModal({
           )}
 
           {/* Compact 2-Row Metadata, Dates, Currency & Parties */}
-          <section className="rounded-2xl sm:rounded-3xl bg-[#F8F9FB] border border-slate-200/80 p-3.5 sm:p-4 space-y-3">
+          <section className="rounded-2xl sm:rounded-3xl bg-gradient-to-br from-blue-50/90 via-sky-50/40 to-indigo-50/40 dark:from-[#12223d] dark:via-[#141d31] dark:to-[#181b33] border border-blue-200/80 dark:border-blue-500/30 p-3.5 sm:p-4 space-y-3 shadow-xs">
             {/* Row 1: Invoice No + Issue Date + Due Date + Currency */}
             <div className="grid grid-cols-2 sm:grid-cols-[minmax(0,0.95fr)_minmax(0,1.25fr)_minmax(0,1.25fr)_minmax(0,0.95fr)] gap-2.5">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-[11px] font-bold text-blue-700 dark:text-blue-300 mb-1">
                   {docType === 'estimate' ? t('builder.estimateNo') : t('builder.invoiceNo')}
                 </label>
                 <input
@@ -587,12 +609,12 @@ export function InvoiceBuilderModal({
                   value={invoiceNumber}
                   onChange={(e) => setInvoiceNumber(e.target.value)}
                   required
-                  className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm font-mono tabular-nums outline-none"
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-blue-200/80 dark:border-blue-500/25 focus:border-[#1677FF] text-xs sm:text-sm font-mono font-semibold tabular-nums outline-none"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-[11px] font-bold text-sky-700 dark:text-sky-300 mb-1">
                   {t('builder.issueDate')}
                 </label>
                 <input
@@ -600,12 +622,12 @@ export function InvoiceBuilderModal({
                   value={issueDate}
                   onChange={(e) => setIssueDate(e.target.value)}
                   required
-                  className="w-full px-2.5 py-2 rounded-xl bg-white border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm font-mono tabular-nums outline-none"
+                  className="w-full px-2.5 py-2 rounded-xl bg-white border border-sky-200/80 dark:border-sky-500/25 focus:border-sky-500 text-xs sm:text-sm font-mono tabular-nums outline-none"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-[11px] font-bold text-amber-700 dark:text-amber-300 mb-1">
                   {t('builder.dueDate')}
                 </label>
                 <input
@@ -613,12 +635,12 @@ export function InvoiceBuilderModal({
                   value={dueDate}
                   onChange={(e) => setDueDate(e.target.value)}
                   required
-                  className="w-full px-2.5 py-2 rounded-xl bg-white border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm font-mono tabular-nums outline-none"
+                  className="w-full px-2.5 py-2 rounded-xl bg-white border border-amber-200/80 dark:border-amber-500/25 focus:border-amber-500 text-xs sm:text-sm font-mono tabular-nums outline-none"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-[11px] font-bold text-emerald-700 dark:text-emerald-300 mb-1">
                   {t('builder.currency')}
                 </label>
                 <PrettySelect
@@ -627,10 +649,18 @@ export function InvoiceBuilderModal({
                   ariaLabel={t('builder.currency')}
                   align="right"
                   showTriggerDot
-                  triggerClassName="w-full px-2.5 py-2 rounded-xl bg-white hover:border-slate-300 border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm text-slate-900"
+                  triggerClassName="w-full px-2.5 py-2 rounded-xl bg-white hover:border-emerald-300 border border-emerald-200/80 dark:border-emerald-500/25 focus:border-emerald-500 text-xs sm:text-sm text-slate-900"
                   options={(Object.keys(CURRENCY_META) as CurrencyCode[]).map((code) => ({
                     value: code,
                     label: CURRENCY_META[code].label,
+                    dotClass:
+                      code === 'BDT'
+                        ? 'bg-emerald-400'
+                        : code === 'USD'
+                          ? 'bg-blue-400'
+                          : code === 'EUR'
+                            ? 'bg-indigo-400'
+                            : 'bg-violet-400',
                   }))}
                 />
               </div>
@@ -640,13 +670,13 @@ export function InvoiceBuilderModal({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] font-semibold text-slate-600">
+                  <label className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300">
                     {t('builder.profile')}
                   </label>
                   <button
                     type="button"
                     onClick={onQuickCreateProfile}
-                    className="text-[11px] font-semibold text-[#1677FF] hover:underline cursor-pointer"
+                    className="px-2 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-500/15 dark:hover:bg-indigo-500/25 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 transition-colors cursor-pointer"
                   >
                     {t('builder.newProfile')}
                   </button>
@@ -657,10 +687,14 @@ export function InvoiceBuilderModal({
                   ariaLabel={t('builder.profile')}
                   placeholder={t('builder.noProfiles')}
                   showTriggerDot
-                  triggerClassName="w-full px-3 py-2 rounded-xl bg-white hover:border-slate-300 border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm text-slate-900"
+                  triggerClassName="w-full px-3 py-2 rounded-xl bg-white hover:border-indigo-300 border border-indigo-200/80 dark:border-indigo-500/25 focus:border-indigo-500 text-xs sm:text-sm text-slate-900"
                   options={
                     profiles.length > 0
-                      ? profiles.map((p) => ({ value: p.id, label: p.name }))
+                      ? profiles.map((p) => ({
+                          value: p.id,
+                          label: p.name,
+                          dotClass: 'bg-indigo-400',
+                        }))
                       : [{ value: '', label: t('builder.noProfiles'), dotClass: 'bg-[#E5E7EB]' }]
                   }
                 />
@@ -668,13 +702,13 @@ export function InvoiceBuilderModal({
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] font-semibold text-slate-600">
+                  <label className="text-[11px] font-bold text-violet-700 dark:text-violet-300">
                     {t('builder.client')}
                   </label>
                   <button
                     type="button"
                     onClick={onQuickCreateClient}
-                    className="text-[11px] font-semibold text-[#1677FF] hover:underline cursor-pointer"
+                    className="px-2 py-0.5 rounded-full bg-violet-50 hover:bg-violet-100 dark:bg-violet-500/15 dark:hover:bg-violet-500/25 text-[11px] font-semibold text-violet-700 dark:text-violet-300 transition-colors cursor-pointer"
                   >
                     {t('builder.newClient')}
                   </button>
@@ -685,10 +719,14 @@ export function InvoiceBuilderModal({
                   ariaLabel={t('builder.client')}
                   placeholder={t('builder.noClients')}
                   showTriggerDot
-                  triggerClassName="w-full px-3 py-2 rounded-xl bg-white hover:border-slate-300 border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm text-slate-900"
+                  triggerClassName="w-full px-3 py-2 rounded-xl bg-white hover:border-violet-300 border border-violet-200/80 dark:border-violet-500/25 focus:border-violet-500 text-xs sm:text-sm text-slate-900"
                   options={
                     clients.length > 0
-                      ? clients.map((c) => ({ value: c.id, label: c.name }))
+                      ? clients.map((c) => ({
+                          value: c.id,
+                          label: c.name,
+                          dotClass: 'bg-violet-400',
+                        }))
                       : [{ value: '', label: t('builder.noClients'), dotClass: 'bg-[#E5E7EB]' }]
                   }
                 />
@@ -697,11 +735,14 @@ export function InvoiceBuilderModal({
           </section>
 
           {/* Line Items Section (Single-Line Compact Table) */}
-          <section className="rounded-3xl border border-slate-200/80 p-3.5 sm:p-5 space-y-2.5">
+          <section className="rounded-3xl bg-gradient-to-br from-indigo-50/70 via-white to-violet-50/45 dark:from-[#191c36] dark:via-[#141929] dark:to-[#1d1730] border border-indigo-200/80 dark:border-indigo-500/30 p-3.5 sm:p-5 space-y-2.5 shadow-xs">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
+                <span className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-white flex items-center justify-center shadow-xs shrink-0">
+                  <Layers className="w-3.5 h-3.5" />
+                </span>
                 <h2 className="text-sm font-bold text-slate-900">{t('builder.lineItems')}</h2>
-                <span className="px-2 py-0.5 rounded-full bg-[#F4F5F7] text-[11px] font-semibold text-slate-600 tabular-nums">
+                <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-500/20 border border-indigo-200/80 dark:border-indigo-400/30 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 tabular-nums">
                   {t('builder.lineCount', {
                     count:
                       lang === 'bn'
@@ -718,7 +759,7 @@ export function InvoiceBuilderModal({
                     { name: '', description: '', quantity: 1, unitPrice: 0, lineTotal: 0 },
                   ])
                 }
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-blue-50 hover:bg-blue-100 text-[#1677FF] text-xs font-bold transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-gradient-to-r from-[#1677FF] to-indigo-600 hover:from-[#0E63E0] hover:to-indigo-700 text-white text-xs font-bold shadow-sm shadow-indigo-500/20 transition-all cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 {t('builder.addLine')}
@@ -726,14 +767,14 @@ export function InvoiceBuilderModal({
             </div>
 
             {/* Desktop Single-Line Column Headers */}
-            <div className="hidden sm:grid sm:grid-cols-[22px_minmax(0,1fr)_58px_92px_82px_28px] xl:grid-cols-[24px_minmax(0,1fr)_68px_112px_94px_30px] gap-2 px-2.5 pt-1 text-[11px] font-semibold text-slate-500">
+            <div className="hidden sm:grid sm:grid-cols-[22px_minmax(0,1fr)_58px_92px_82px_28px] xl:grid-cols-[24px_minmax(0,1fr)_68px_112px_94px_30px] gap-2 px-2.5 pt-1 text-[11px] font-bold text-indigo-700/80 dark:text-indigo-300/80">
               <span className="text-center">#</span>
               <span>{t('sheet.item')}</span>
               <span className="text-right">{t('sheet.qty')}</span>
               <span className="text-right">
                 {t('sheet.rate')} ({CURRENCY_META[currency].symbol})
               </span>
-              <span className="text-right">{t('sheet.amount')}</span>
+              <span className="text-right text-emerald-700 dark:text-emerald-300">{t('sheet.amount')}</span>
               <span />
             </div>
 
@@ -747,11 +788,11 @@ export function InvoiceBuilderModal({
                 return (
                   <div
                     key={idx}
-                    className="px-2.5 py-2 rounded-xl bg-[#F8F9FB] border border-slate-200/70"
+                    className="px-2.5 py-2 rounded-xl bg-[#F8F9FB] border border-indigo-200/70 dark:border-indigo-500/20 hover:border-indigo-300 dark:hover:border-indigo-400/40 transition-colors"
                   >
                     <div className="grid grid-cols-12 sm:grid-cols-[22px_minmax(0,1fr)_58px_92px_82px_28px] xl:grid-cols-[24px_minmax(0,1fr)_68px_112px_94px_30px] gap-2 items-center">
                       {/* Index # */}
-                      <span className="hidden sm:block text-center text-[11px] font-mono text-slate-400 tabular-nums">
+                      <span className="hidden sm:flex w-5 h-5 mx-auto rounded-full bg-indigo-50 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 items-center justify-center text-[11px] font-mono font-bold tabular-nums">
                         {idx + 1}
                       </span>
 
@@ -762,7 +803,7 @@ export function InvoiceBuilderModal({
                             value={li.itemId || ''}
                             onChange={(next) => applyCatalogItem(idx, next)}
                             ariaLabel={t('builder.pickItem')}
-                            triggerClassName="w-8 h-8 rounded-lg bg-white border border-slate-200 hover:border-[#1677FF] text-slate-500 hover:text-[#1677FF] !justify-center !gap-0 shrink-0"
+                            triggerClassName="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-500/15 border border-blue-200 dark:border-blue-500/35 hover:border-[#1677FF] text-blue-700 dark:text-blue-300 !justify-center !gap-0 shrink-0"
                             customTrigger={<Package className="w-3.5 h-3.5" />}
                             options={[
                               { value: '', label: t('builder.pickItem'), dotClass: 'bg-[#E5E7EB]' },
@@ -851,7 +892,13 @@ export function InvoiceBuilderModal({
                         <span className="block sm:hidden text-[10px] font-semibold text-slate-500 mb-0.5">
                           {t('sheet.amount')}
                         </span>
-                        <div className="text-xs sm:text-sm font-mono font-bold text-slate-900 tabular-nums truncate py-1.5">
+                        <div
+                          className={`text-xs sm:text-sm font-mono font-bold tabular-nums truncate py-1.5 ${
+                            (Number(li.quantity) || 0) * (Number(li.unitPrice) || 0) > 0
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : 'text-slate-900'
+                          }`}
+                        >
                           {formatMoney(
                             (Number(li.quantity) || 0) * (Number(li.unitPrice) || 0),
                             currency
@@ -892,24 +939,25 @@ export function InvoiceBuilderModal({
           </section>
 
           {/* Compact Side-by-Side Notes & Financial Summary */}
-          <section className="rounded-2xl sm:rounded-3xl bg-[#F8F9FB] border border-slate-200/80 p-3.5 sm:p-4">
+          <section className="rounded-2xl sm:rounded-3xl bg-gradient-to-br from-amber-50/70 via-white to-emerald-50/60 dark:from-[#211c16]/75 dark:via-[#141a27] dark:to-[#102421]/80 border border-emerald-200/75 dark:border-emerald-500/25 p-3.5 sm:p-4 shadow-xs">
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5 items-stretch">
               {/* Left: Notes & Payment Terms */}
               <div className="sm:col-span-6 flex flex-col">
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  {t('builder.notes')}
+                <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 mb-1.5">
+                  <StickyNote className="w-3.5 h-3.5" />
+                  <span>{t('builder.notes')}</span>
                 </label>
                 <textarea
                   rows={3}
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                   placeholder={t('builder.notesPlaceholder')}
-                  className="flex-1 w-full px-3 py-2 rounded-xl bg-white border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm text-slate-800 outline-none resize-none"
+                  className="flex-1 w-full px-3 py-2 rounded-xl bg-white border border-amber-200/80 dark:border-amber-500/25 focus:border-amber-500 text-xs sm:text-sm text-slate-800 outline-none resize-none"
                 />
               </div>
 
               {/* Right: Compact Financial Summary */}
-              <div className="sm:col-span-6 bg-white rounded-2xl p-3 sm:p-3.5 border border-slate-200/80 space-y-2 flex flex-col justify-center">
+              <div className="sm:col-span-6 rounded-2xl bg-gradient-to-b from-blue-50/55 via-white to-emerald-50/45 dark:from-[#142035] dark:via-[#131a29] dark:to-[#102124] p-3 sm:p-3.5 border border-blue-200/80 dark:border-blue-500/30 space-y-2 flex flex-col justify-center">
                 <div className="flex items-center justify-between text-xs sm:text-sm text-slate-600">
                   <span>{t('builder.subtotal')}</span>
                   <span className="font-mono font-semibold text-slate-900 tabular-nums">
@@ -918,7 +966,9 @@ export function InvoiceBuilderModal({
                 </div>
 
                 <div className="flex items-center justify-between gap-2 text-xs sm:text-sm text-slate-600">
-                  <label className="whitespace-nowrap">{t('builder.tax')}</label>
+                  <label className="whitespace-nowrap text-sky-700 dark:text-sky-300 font-medium">
+                    {t('builder.tax')}
+                  </label>
                   <div className="flex items-center gap-2">
                     <input
                       type="number"
@@ -927,16 +977,16 @@ export function InvoiceBuilderModal({
                       step="0.5"
                       value={taxRate}
                       onChange={(e) => setTaxRate(Number(e.target.value))}
-                      className="no-number-spinner w-16 sm:w-20 px-2.5 py-1 rounded-lg bg-[#F8F9FB] border border-slate-200 text-xs sm:text-sm font-mono text-right tabular-nums outline-none focus:border-[#1677FF]"
+                      className="no-number-spinner w-16 sm:w-20 px-2.5 py-1 rounded-lg bg-[#F8F9FB] border border-sky-200/80 dark:border-sky-500/25 text-xs sm:text-sm font-mono text-right tabular-nums outline-none focus:border-sky-500"
                     />
-                    <span className="font-mono text-xs text-slate-700 tabular-nums min-w-[64px] text-right">
+                    <span className="font-mono text-xs text-sky-700 dark:text-sky-300 tabular-nums min-w-[64px] text-right">
                       {formatMoney(totals.taxAmount, currency)}
                     </span>
                   </div>
                 </div>
 
                 <div className="flex items-center justify-between gap-2 text-xs sm:text-sm text-slate-600">
-                  <label className="whitespace-nowrap">
+                  <label className="whitespace-nowrap text-rose-600 dark:text-rose-300 font-medium">
                     {t('builder.discount', { symbol: CURRENCY_META[currency].symbol })}
                   </label>
                   <input
@@ -945,20 +995,20 @@ export function InvoiceBuilderModal({
                     step="any"
                     value={discountAmount}
                     onChange={(e) => setDiscountAmount(Number(e.target.value))}
-                    className="no-number-spinner w-24 sm:w-28 px-2.5 py-1 rounded-lg bg-[#F8F9FB] border border-slate-200 text-xs sm:text-sm font-mono text-right tabular-nums outline-none focus:border-[#1677FF]"
+                    className="no-number-spinner w-24 sm:w-28 px-2.5 py-1 rounded-lg bg-[#F8F9FB] border border-rose-200/80 dark:border-rose-500/25 text-xs sm:text-sm font-mono text-right tabular-nums outline-none focus:border-rose-500"
                   />
                 </div>
 
-                <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between text-xs sm:text-sm font-bold text-slate-900">
+                <div className="px-3 py-2 rounded-xl bg-blue-50/90 dark:bg-blue-500/15 border border-blue-200/80 dark:border-blue-400/25 flex items-center justify-between text-xs sm:text-sm font-bold text-blue-900 dark:text-blue-200">
                   <span>{t('builder.grandTotal')}</span>
-                  <span className="font-mono text-[#1677FF] tabular-nums">
+                  <span className="font-mono text-[#1677FF] text-sm sm:text-base tabular-nums">
                     {formatMoney(totals.totalAmount, currency)}
                   </span>
                 </div>
 
                 <>
-                  <div className="pt-1.5 border-t border-slate-100 flex items-center justify-between gap-2 text-xs sm:text-sm text-slate-700">
-                      <label className="whitespace-nowrap font-medium">
+                  <div className="pt-1 flex items-center justify-between gap-2 text-xs sm:text-sm text-slate-700">
+                      <label className="whitespace-nowrap font-semibold text-emerald-700 dark:text-emerald-300">
                         {hasExistingPaymentReceipts
                           ? t('builder.paidRecorded')
                           : t('builder.advancePaid', { symbol: CURRENCY_META[currency].symbol })}
@@ -975,7 +1025,7 @@ export function InvoiceBuilderModal({
                           step="any"
                           value={advancePaid}
                           onChange={(e) => handleAdvancePaidChange(Number(e.target.value))}
-                          className="no-number-spinner w-24 sm:w-28 px-2.5 py-1 rounded-lg bg-[#F8F9FB] border border-slate-200 text-xs sm:text-sm font-mono text-right tabular-nums outline-none focus:border-[#1677FF]"
+                          className="no-number-spinner w-24 sm:w-28 px-2.5 py-1 rounded-lg bg-[#F8F9FB] border border-emerald-200/80 dark:border-emerald-500/25 text-xs sm:text-sm font-mono text-right tabular-nums outline-none focus:border-emerald-500"
                         />
                       )}
                     </div>
@@ -1028,8 +1078,22 @@ export function InvoiceBuilderModal({
                       </div>
                     )}
 
-                    <div className="pt-1.5 border-t border-slate-100 flex items-center justify-between text-xs sm:text-sm font-bold">
-                      <span className="text-slate-800">{t('builder.totalDue')}</span>
+                    <div
+                      className={`px-3 py-2 rounded-xl border flex items-center justify-between text-xs sm:text-sm font-bold ${
+                        balanceDuePreview > 0
+                          ? 'bg-red-50/90 dark:bg-red-500/15 border-red-200/80 dark:border-red-400/25'
+                          : 'bg-emerald-50/90 dark:bg-emerald-500/15 border-emerald-200/80 dark:border-emerald-400/25'
+                      }`}
+                    >
+                      <span
+                        className={
+                          balanceDuePreview > 0
+                            ? 'text-red-700 dark:text-red-300'
+                            : 'text-emerald-800 dark:text-emerald-300'
+                        }
+                      >
+                        {t('builder.totalDue')}
+                      </span>
                       <span
                         className={`font-mono tabular-nums ${
                           balanceDuePreview > 0 ? 'text-red-600' : 'text-emerald-700'
@@ -1044,10 +1108,10 @@ export function InvoiceBuilderModal({
           </section>
 
           {/* Slim Bottom Action Bar */}
-          <div className="rounded-2xl bg-[#F9FAFB] border border-slate-200/80 px-3.5 sm:px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="rounded-2xl bg-gradient-to-r from-blue-50/90 via-indigo-50/60 to-emerald-50/70 dark:from-[#13213a] dark:via-[#161c32] dark:to-[#102421] border border-blue-200/80 dark:border-blue-500/30 px-3.5 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shadow-xs">
             <div className="flex flex-col gap-0.5 text-xs sm:text-sm text-slate-600">
               <div className="flex items-center gap-2">
-                <span className="font-semibold">{t('builder.grandTotal')}:</span>
+                <span className="font-semibold text-blue-800 dark:text-blue-200">{t('builder.grandTotal')}:</span>
                 <span className="font-mono font-extrabold text-[#1677FF] text-base sm:text-lg tabular-nums">
                   {formatMoney(totals.totalAmount, currency)}
                 </span>
@@ -1081,7 +1145,7 @@ export function InvoiceBuilderModal({
                   type="button"
                   disabled={saving}
                   onClick={() => void submitDocument('draft')}
-                  className="px-4 py-2 rounded-full bg-slate-800 hover:bg-slate-900 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                  className="px-4 py-2 rounded-full bg-amber-50 hover:bg-amber-100/80 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 border border-amber-200 dark:border-amber-500/35 disabled:opacity-60 text-amber-800 dark:text-amber-300 text-xs sm:text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
                 >
                   {t('builder.saveAsDraft')}
                 </button>
@@ -1089,7 +1153,7 @@ export function InvoiceBuilderModal({
               <button
                 type="submit"
                 disabled={saving}
-                className="px-5 py-2 rounded-full bg-[#1677FF] hover:bg-[#0E63E0] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold transition-colors shadow-xs cursor-pointer whitespace-nowrap"
+                className="px-5 py-2 rounded-full bg-gradient-to-r from-[#1677FF] to-indigo-600 hover:from-[#0E63E0] hover:to-indigo-700 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold transition-all shadow-md shadow-blue-500/25 cursor-pointer whitespace-nowrap"
               >
                 {saving
                   ? t('common.saving')
@@ -1107,11 +1171,11 @@ export function InvoiceBuilderModal({
         <aside
           className={`${
             mobileTab === 'preview' ? 'block' : 'hidden lg:block'
-          } lg:col-span-5 lg:sticky lg:top-6 rounded-3xl bg-[#F4F5F7] border border-slate-200/80 overflow-hidden`}
+          } lg:col-span-5 lg:sticky lg:top-6 rounded-3xl bg-[#F4F5F7] border border-indigo-200/75 dark:border-indigo-500/25 overflow-hidden shadow-xs`}
         >
-          <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200/80 flex items-center justify-between gap-2 flex-wrap bg-[#F9FAFB]">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-indigo-200/70 dark:border-indigo-500/25 flex items-center justify-between gap-2 flex-wrap bg-gradient-to-r from-emerald-50/80 via-blue-50/50 to-indigo-50/75 dark:from-[#102421]/80 dark:via-[#141d31] dark:to-[#1a1c36]">
             <div className="inline-flex items-center gap-2 text-xs font-bold text-slate-800">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 ring-4 ring-emerald-500/20 shrink-0" />
               <span>{t('builder.livePreview')}</span>
             </div>
 
