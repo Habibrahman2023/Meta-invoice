@@ -2037,11 +2037,6 @@ export class SupabaseClient {
       throw new Error('Transfer quantity must be greater than zero.');
     }
     const sourcePrevStock = Number(sourceRow.stock_qty || 0);
-    if (sourcePrevStock + 0.0001 < transferQuantity) {
-      throw new Error(
-        `Insufficient stock in ${sourceRow.name} (Available: ${roundMoney(sourcePrevStock)} ${sourceRow.unit_label || ''}).`
-      );
-    }
 
     const netReceivedQuantity = roundMoney(
       input.netReceivedQuantity !== undefined

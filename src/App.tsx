@@ -1955,9 +1955,6 @@ function InvoiceWorkspace({
         Math.max(0, Number(input.netReceivedQuantity ?? transferQty) || 0) * 100
       ) / 100;
       const sourcePrevStock = Number(sourceItem.stockQty ?? 0);
-      if (sourcePrevStock + 0.0001 < transferQty) {
-        throw new Error(`Insufficient stock in ${sourceItem.name}.`);
-      }
 
       const nowIso = new Date().toISOString();
       const movDate = input.movementDate || nowIso.slice(0, 10);

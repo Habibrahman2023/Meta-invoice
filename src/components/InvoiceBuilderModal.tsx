@@ -768,10 +768,11 @@ export function InvoiceBuilderModal({
                               { value: '', label: t('builder.pickItem'), dotClass: 'bg-[#E5E7EB]' },
                               ...pickerItems.map((it) => {
                                 const pricePart = formatMoney(it.unitPrice, currency);
+                                const stockQty = Math.round(Number(it.stockQty ?? 0) * 100) / 100;
                                 const stockPart = it.trackStock
-                                  ? Number(it.stockQty ?? 0) <= 0
-                                    ? ` · ${t('items.outOfStock')}`
-                                    : ` · ${t('items.inStock', { qty: Number(it.stockQty ?? 0) })}`
+                                  ? stockQty <= 0
+                                    ? ` · ${t('items.outOfStock')}${stockQty < 0 ? ` (${stockQty})` : ''}`
+                                    : ` · ${t('items.inStock', { qty: stockQty })}`
                                   : '';
                                 return {
                                   value: it.id,

@@ -784,10 +784,10 @@ export const ItemsView = React.memo(function ItemsView({
                             }`}
                           >
                             {isOut
-                              ? t('items.outOfStock')
+                              ? `${t('items.outOfStock')}${qty < 0 ? ` (${Math.round(qty * 100) / 100})` : ''}`
                               : isLow
-                                ? t('items.lowStock', { qty })
-                                : t('items.inStock', { qty })}
+                                ? t('items.lowStock', { qty: Math.round(qty * 100) / 100 })
+                                : t('items.inStock', { qty: Math.round(qty * 100) / 100 })}
                           </span>
                         ) : (
                           <span className="text-xs text-slate-400">{t('items.untracked')}</span>

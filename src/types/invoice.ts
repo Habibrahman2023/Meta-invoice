@@ -236,12 +236,15 @@ export const CURRENCY_META: Record<CurrencyCode, { symbol: string; label: string
 
 export function formatMoney(amount: number, currency: CurrencyCode): string {
   const meta = CURRENCY_META[currency] || CURRENCY_META.BDT;
-  const safe = Number.isFinite(amount) ? amount : 0;
+  const raw = Number.isFinite(amount) ? amount : 0;
+  const safe = Math.abs(raw) < 0.000001 ? 0 : raw;
+  const isNegative = safe < 0;
+  const absVal = Math.abs(safe);
   const formatted = new Intl.NumberFormat('en-US', {
-    minimumFractionDigits: safe % 1 === 0 ? 0 : 2,
+    minimumFractionDigits: absVal % 1 === 0 ? 0 : 2,
     maximumFractionDigits: 2,
-  }).format(safe);
-  return `${meta.symbol}${formatted}`;
+  }).format(absVal);
+  return `${isNegative ? '-' : ''}${meta.symbol}${formatted}`;
 }
 
 export function roundCurrency(amount: number): number {

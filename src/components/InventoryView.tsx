@@ -934,14 +934,6 @@ export function StockAdjustmentModal({
         setError(t('inventory.transferErrZero'));
         return;
       }
-      if (transferQtyNum > sourceCurrentStock + 0.0001) {
-        setError(
-          t('inventory.transferErrInsufficient', {
-            available: `${sourceCurrentStock} ${sourceItem?.unitLabel || 'USD'}`,
-          })
-        );
-        return;
-      }
       setSaving(true);
       setError('');
       try {
@@ -2945,19 +2937,20 @@ export const InventoryView = React.memo(function InventoryView({
       const qty = Number(it.stockQty ?? 0);
       const alert = Number(it.lowStockAlert ?? 5);
       const cost = activeRateMap.get(it.id)?.rate ?? Number(it.costPrice ?? 0);
-      if (qty > 0) {
-        totalUnits += qty;
-        valuation += qty * cost;
-      }
+      totalUnits += qty;
+      valuation += qty * cost;
       if (qty <= alert) {
         lowOrOut += 1;
       }
     }
 
+    const netUnits = Math.round(totalUnits * 100) / 100;
+    const netValuation = Math.round(valuation * 100) / 100;
+
     return {
       trackedCount: tracked.length,
-      totalUnits: Math.round(totalUnits * 100) / 100,
-      valuation: Math.round(valuation * 100) / 100,
+      totalUnits: Math.abs(netUnits) < 0.000001 ? 0 : netUnits,
+      valuation: Math.abs(netValuation) < 0.000001 ? 0 : netValuation,
       lowOrOutCount: lowOrOut,
     };
   }, [items, activeItemFilter, activeRateMap]);
@@ -3034,7 +3027,7 @@ export const InventoryView = React.memo(function InventoryView({
             it.trackStock ? Number(it.lowStockAlert ?? 5) : '-',
             cost,
             it.unitPrice,
-            it.trackStock ? Math.max(0, qty) * cost : 0,
+            it.trackStock ? round2(qty * cost) : 0,
           ];
         })
       );
@@ -3236,14 +3229,23 @@ export const InventoryView = React.memo(function InventoryView({
                 {walletPipeline.binance?.name || t('inventory.walletNotCreated')}
               </p>
               <div className="flex items-baseline justify-between gap-2 pt-1">
-                <p className="text-2xl font-extrabold font-mono tabular-nums text-slate-900">
-                  {walletPipeline.binance
-                    ? `${round2(Number(walletPipeline.binance.stockQty || 0))}`
-                    : '0.00'}{' '}
-                  <span className="text-xs font-bold text-amber-700 dark:text-amber-300">
-                    {walletPipeline.binance?.unitLabel || 'USDT'}
-                  </span>
-                </p>
+                {(() => {
+                  const binanceQty = walletPipeline.binance
+                    ? round2(Number(walletPipeline.binance.stockQty || 0))
+                    : 0;
+                  return (
+                    <p
+                      className={`text-2xl font-extrabold font-mono tabular-nums ${
+                        binanceQty < 0 ? 'text-rose-600 dark:text-red-400' : 'text-slate-900'
+                      }`}
+                    >
+                      {walletPipeline.binance ? `${binanceQty}` : '0.00'}{' '}
+                      <span className="text-xs font-bold text-amber-700 dark:text-amber-300">
+                        {walletPipeline.binance?.unitLabel || 'USDT'}
+                      </span>
+                    </p>
+                  );
+                })()}
                 <div className="text-right font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap shrink-0">
                   <span>
                     {t('inventory.walletAvgRate')}:{' '}
@@ -3352,12 +3354,25 @@ export const InventoryView = React.memo(function InventoryView({
                 {walletPipeline.card?.name || t('inventory.walletNotCreated')}
               </p>
               <div className="flex items-baseline justify-between gap-2 pt-1">
-                <p className="text-2xl font-extrabold font-mono tabular-nums text-indigo-950 dark:text-indigo-100">
-                  ${walletPipeline.card ? round2(Number(walletPipeline.card.stockQty || 0)).toFixed(2) : '0.00'}{' '}
-                  <span className="text-xs font-bold text-indigo-600 dark:text-indigo-300">
-                    {walletPipeline.card?.unitLabel || 'USD'}
-                  </span>
-                </p>
+                {(() => {
+                  const cardQty = walletPipeline.card
+                    ? round2(Number(walletPipeline.card.stockQty || 0))
+                    : 0;
+                  return (
+                    <p
+                      className={`text-2xl font-extrabold font-mono tabular-nums ${
+                        cardQty < 0
+                          ? 'text-rose-600 dark:text-red-400'
+                          : 'text-indigo-950 dark:text-indigo-100'
+                      }`}
+                    >
+                      {cardQty < 0 ? '-' : ''}${Math.abs(cardQty).toFixed(2)}{' '}
+                      <span className="text-xs font-bold text-indigo-600 dark:text-indigo-300">
+                        {walletPipeline.card?.unitLabel || 'USD'}
+                      </span>
+                    </p>
+                  );
+                })()}
                 <div className="text-right font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap shrink-0">
                   <span>
                     {t('inventory.walletAvgRate')}:{' '}
@@ -3466,12 +3481,23 @@ export const InventoryView = React.memo(function InventoryView({
                 {walletPipeline.meta?.name || t('inventory.walletNotCreated')}
               </p>
               <div className="flex items-baseline justify-between gap-2 pt-1">
-                <p className="text-2xl font-extrabold font-mono tabular-nums text-emerald-700">
-                  ${walletPipeline.meta ? round2(Number(walletPipeline.meta.stockQty || 0)).toFixed(2) : '0.00'}{' '}
-                  <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
-                    {walletPipeline.meta?.unitLabel || 'USD'}
-                  </span>
-                </p>
+                {(() => {
+                  const metaQty = walletPipeline.meta
+                    ? round2(Number(walletPipeline.meta.stockQty || 0))
+                    : 0;
+                  return (
+                    <p
+                      className={`text-2xl font-extrabold font-mono tabular-nums ${
+                        metaQty < 0 ? 'text-rose-600 dark:text-red-400' : 'text-emerald-700'
+                      }`}
+                    >
+                      {metaQty < 0 ? '-' : ''}${Math.abs(metaQty).toFixed(2)}{' '}
+                      <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                        {walletPipeline.meta?.unitLabel || 'USD'}
+                      </span>
+                    </p>
+                  );
+                })()}
                 <div className="text-right font-mono tabular-nums text-xs text-slate-500 whitespace-nowrap shrink-0">
                   <span>
                     {t('inventory.walletAvgRate')}:{' '}
@@ -3536,7 +3562,13 @@ export const InventoryView = React.memo(function InventoryView({
           </p>
         </div>
 
-        <div className="rounded-[24px] bg-gradient-to-br from-indigo-600 to-violet-700 text-white p-5 flex flex-col justify-between min-h-[136px] shadow-sm shadow-indigo-500/15">
+        <div
+          className={`rounded-[24px] text-white p-5 flex flex-col justify-between min-h-[136px] shadow-sm ${
+            stats.totalUnits < 0
+              ? 'bg-gradient-to-br from-rose-600 to-red-700 shadow-rose-500/15'
+              : 'bg-gradient-to-br from-indigo-600 to-violet-700 shadow-indigo-500/15'
+          }`}
+        >
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-white/90">{t('inventory.kpiTotalUnits')}</span>
             <div className="w-9 h-9 rounded-full bg-white/20 flex items-center justify-center">
@@ -3548,7 +3580,13 @@ export const InventoryView = React.memo(function InventoryView({
           </p>
         </div>
 
-        <div className="rounded-[24px] bg-gradient-to-br from-emerald-600 to-teal-700 text-white p-5 flex flex-col justify-between min-h-[136px] shadow-sm shadow-emerald-500/15">
+        <div
+          className={`rounded-[24px] text-white p-5 flex flex-col justify-between min-h-[136px] shadow-sm ${
+            stats.valuation < 0
+              ? 'bg-gradient-to-br from-rose-600 to-red-700 shadow-rose-500/15'
+              : 'bg-gradient-to-br from-emerald-600 to-teal-700 shadow-emerald-500/15'
+          }`}
+        >
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-white/90">
               {t('inventory.kpiStockValuation')}
@@ -3791,7 +3829,7 @@ export const InventoryView = React.memo(function InventoryView({
                       const alert = Number(it.lowStockAlert ?? 5);
                       const rateInfo = activeRateMap.get(it.id);
                       const cost = rateInfo ? rateInfo.rate : Number(it.costPrice ?? 0);
-                      const stockVal = tracked ? Math.max(0, qty) * cost : 0;
+                      const stockVal = tracked ? round2(qty * cost) : 0;
                       const isOut = tracked && qty <= 0;
                       const isLow = tracked && qty > 0 && qty <= alert;
                       return (
@@ -3857,7 +3895,13 @@ export const InventoryView = React.memo(function InventoryView({
                           >
                             {tracked ? `${qty} ${it.unitLabel || ''}` : '—'}
                           </td>
-                          <td className="py-4 px-3 text-right font-mono font-semibold tabular-nums text-blue-700 dark:text-blue-300 whitespace-nowrap">
+                          <td
+                            className={`py-4 px-3 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                              tracked && stockVal < 0
+                                ? 'text-rose-600 dark:text-red-400'
+                                : 'text-blue-700 dark:text-blue-300'
+                            }`}
+                          >
                             {tracked ? formatMoney(stockVal, currency) : '—'}
                           </td>
                           <td className="py-4 px-3 whitespace-nowrap">

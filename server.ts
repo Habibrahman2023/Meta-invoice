@@ -3529,11 +3529,6 @@ async function startServer() {
     }
 
     const sourcePrevStock = Number(sourceItem.stock_qty || 0);
-    if (sourcePrevStock + 0.0001 < transferQuantity) {
-      return res.status(400).json({
-        error: `Insufficient stock in ${sourceItem.name} (Available: ${roundMoney(sourcePrevStock)} ${sourceItem.unit_label || ''}).`,
-      });
-    }
 
     const netReceivedQuantity = roundMoney(
       req.body?.netReceivedQuantity !== undefined
