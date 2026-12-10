@@ -763,8 +763,14 @@ export class ApiClient {
     return res.item;
   }
 
-  async deleteItem(id: string) {
-    await this.request(`/api/items/${id}`, { method: 'DELETE' });
+  async deleteItem(
+    id: string
+  ): Promise<{ ok: boolean; deletedMovementIds?: string[]; deletedAccountingIds?: string[] }> {
+    return this.request<{
+      ok: boolean;
+      deletedMovementIds?: string[];
+      deletedAccountingIds?: string[];
+    }>(`/api/items/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
   async listInventoryMovements(): Promise<InventoryMovementRecord[]> {
@@ -806,11 +812,18 @@ export class ApiClient {
 
   async deleteInventoryMovement(
     id: string
-  ): Promise<{ ok: boolean; item: CatalogItem | null; deletedIds?: string[] }> {
-    return this.request<{ ok: boolean; item: CatalogItem | null; deletedIds?: string[] }>(
-      `/api/inventory/movements/${encodeURIComponent(id)}`,
-      { method: 'DELETE' }
-    );
+  ): Promise<{
+    ok: boolean;
+    item: CatalogItem | null;
+    deletedIds?: string[];
+    deletedAccountingIds?: string[];
+  }> {
+    return this.request<{
+      ok: boolean;
+      item: CatalogItem | null;
+      deletedIds?: string[];
+      deletedAccountingIds?: string[];
+    }>(`/api/inventory/movements/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
   async listAccountingEntries(): Promise<AccountingEntryRecord[]> {
@@ -1914,9 +1927,61 @@ export class SupabaseClient {
     return { id: docId, ...clean, createdAt: nowIso, updatedAt: nowIso };
   }
 
-  async deleteItem(id: string) {
-    const { error } = await supabase.from('items').delete().eq('id', id);
+  async deleteItem(
+    id: string
+  ): Promise<{ ok: boolean; deletedMovementIds: string[]; deletedAccountingIds: string[] }> {
+    const ownerId = this.targetOwnerId;
+
+    const { data: movRows } = await supabase
+      .from('inventory_movements')
+      .select('id, reference_type, reference_id')
+      .eq('item_id', id)
+      .eq('user_id', ownerId);
+    const deletedMovementIds = (movRows || []).map((r: any) => String(r.id));
+
+    const accIdSet = new Set<string>();
+    const { data: accByItem } = await supabase
+      .from('accounting_entries')
+      .select('id')
+      .eq('linked_item_id', id)
+      .eq('user_id', ownerId);
+    for (const row of accByItem || []) accIdSet.add(String((row as any).id));
+
+    for (const row of movRows || []) {
+      if ((row as any).reference_type === 'expense' && (row as any).reference_id) {
+        accIdSet.add(String((row as any).reference_id));
+      }
+    }
+
+    if (deletedMovementIds.length > 0) {
+      const { data: accByMov } = await supabase
+        .from('accounting_entries')
+        .select('id')
+        .in('linked_movement_id', deletedMovementIds)
+        .eq('user_id', ownerId);
+      for (const row of accByMov || []) accIdSet.add(String((row as any).id));
+    }
+
+    const deletedAccountingIds = Array.from(accIdSet);
+    if (deletedAccountingIds.length > 0) {
+      await supabase
+        .from('accounting_entries')
+        .delete()
+        .in('id', deletedAccountingIds)
+        .eq('user_id', ownerId);
+    }
+
+    if (deletedMovementIds.length > 0) {
+      await supabase
+        .from('inventory_movements')
+        .delete()
+        .in('id', deletedMovementIds)
+        .eq('user_id', ownerId);
+    }
+
+    const { error } = await supabase.from('items').delete().eq('id', id).eq('user_id', ownerId);
     if (error) handleSupabaseError(error, OperationType.DELETE, `items/${id}`);
+    return { ok: true, deletedMovementIds, deletedAccountingIds };
   }
 
   async listInventoryMovements(): Promise<InventoryMovementRecord[]> {
@@ -2302,7 +2367,12 @@ export class SupabaseClient {
 
   async deleteInventoryMovement(
     id: string
-  ): Promise<{ ok: boolean; item: CatalogItem | null; deletedIds?: string[] }> {
+  ): Promise<{
+    ok: boolean;
+    item: CatalogItem | null;
+    deletedIds?: string[];
+    deletedAccountingIds?: string[];
+  }> {
     const ownerId = this.targetOwnerId;
     const nowIso = new Date().toISOString();
     const { data: mov, error: movErr } = await supabase
@@ -2380,11 +2450,27 @@ export class SupabaseClient {
       }
     }
 
-    await supabase
+    const accIdSet = new Set<string>();
+    const { data: linkedAccRows } = await supabase
       .from('accounting_entries')
-      .delete()
+      .select('id')
       .in('linked_movement_id', deletedIds)
       .eq('user_id', ownerId);
+    for (const row of linkedAccRows || []) accIdSet.add(String((row as any).id));
+    for (const row of rowsToDelete) {
+      if (row.reference_type === 'expense' && row.reference_id) {
+        accIdSet.add(String(row.reference_id));
+      }
+    }
+    const deletedAccountingIds = Array.from(accIdSet);
+
+    if (deletedAccountingIds.length > 0) {
+      await supabase
+        .from('accounting_entries')
+        .delete()
+        .in('id', deletedAccountingIds)
+        .eq('user_id', ownerId);
+    }
     const { error: delErr } = await supabase
       .from('inventory_movements')
       .delete()
@@ -2392,7 +2478,7 @@ export class SupabaseClient {
       .eq('user_id', ownerId);
     if (delErr) handleSupabaseError(delErr, OperationType.DELETE, `inventory_movements/${id}`);
 
-    return { ok: true, item: updatedItem, deletedIds };
+    return { ok: true, item: updatedItem, deletedIds, deletedAccountingIds };
   }
 
   async listAccountingEntries(): Promise<AccountingEntryRecord[]> {

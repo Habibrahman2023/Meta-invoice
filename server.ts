@@ -3365,9 +3365,63 @@ async function startServer() {
   });
 
   app.delete('/api/items/:id', requireAuth, requireManagerOrOwner, async (req: AuthedRequest, res: Response) => {
-    await db.run('DELETE FROM catalog_items WHERE id = ? AND user_id = ?', req.params.id, req.user!.workspaceOwnerId);
-    await recordTombstone(req.user!.workspaceOwnerId, 'item', req.params.id);
-    return res.json({ ok: true });
+    const ownerId = req.user!.workspaceOwnerId;
+    const itemId = req.params.id;
+    const deletedMovementIds: string[] = [];
+    const deletedAccountingIds: string[] = [];
+
+    await db.transaction(async (tx) => {
+      const movRows = (await tx.all(
+        'SELECT id, reference_type, reference_id FROM inventory_movements WHERE item_id = ? AND user_id = ?',
+        itemId,
+        ownerId
+      )) as Array<{ id: string; reference_type?: string; reference_id?: string }>;
+
+      const accIdSet = new Set<string>();
+      const linkedByItem = (await tx.all(
+        'SELECT id FROM accounting_entries WHERE linked_item_id = ? AND user_id = ?',
+        itemId,
+        ownerId
+      )) as Array<{ id: string }>;
+      for (const row of linkedByItem) accIdSet.add(row.id);
+
+      for (const m of movRows) {
+        deletedMovementIds.push(m.id);
+        if (m.reference_type === 'expense' && m.reference_id) {
+          accIdSet.add(m.reference_id);
+        }
+        const linkedByMov = (await tx.all(
+          'SELECT id FROM accounting_entries WHERE linked_movement_id = ? AND user_id = ?',
+          m.id,
+          ownerId
+        )) as Array<{ id: string }>;
+        for (const row of linkedByMov) accIdSet.add(row.id);
+      }
+
+      for (const accId of accIdSet) {
+        await tx.run(
+          'DELETE FROM accounting_entries WHERE id = ? AND user_id = ?',
+          accId,
+          ownerId
+        );
+        await recordTombstone(ownerId, 'accounting_entry', accId, undefined, tx);
+        deletedAccountingIds.push(accId);
+      }
+
+      for (const movId of deletedMovementIds) {
+        await tx.run(
+          'DELETE FROM inventory_movements WHERE id = ? AND user_id = ?',
+          movId,
+          ownerId
+        );
+        await recordTombstone(ownerId, 'inventory_movement', movId, undefined, tx);
+      }
+
+      await tx.run('DELETE FROM catalog_items WHERE id = ? AND user_id = ?', itemId, ownerId);
+      await recordTombstone(ownerId, 'item', itemId, undefined, tx);
+    });
+
+    return res.json({ ok: true, deletedMovementIds, deletedAccountingIds });
   });
 
   // --- Inventory Movements & Stock Adjustment ---
@@ -3723,6 +3777,8 @@ async function startServer() {
 
     const deletedIds = rowsToDelete.map((r) => String(r.id));
 
+    const deletedAccountingIds: string[] = [];
+
     await db.transaction(async (tx) => {
       const combinedDelta = roundStockQty(
         rowsToDelete.reduce((sum, r) => sum + Number(r.quantity_delta || 0), 0)
@@ -3744,6 +3800,7 @@ async function startServer() {
           );
         }
       }
+      const deletedAccSet = new Set<string>();
       for (const row of rowsToDelete) {
         await tx.run(
           'DELETE FROM inventory_movements WHERE id = ? AND user_id = ?',
@@ -3755,17 +3812,20 @@ async function startServer() {
           row.id,
           ownerId
         )) as Array<{ id: string }>;
-        if (linkedAcc.length > 0) {
-          await tx.run(
-            'DELETE FROM accounting_entries WHERE linked_movement_id = ? AND user_id = ?',
-            row.id,
-            ownerId
-          );
-          for (const a of linkedAcc) {
-            await recordTombstone(ownerId, 'accounting_entry', a.id, undefined, tx);
-          }
+        for (const a of linkedAcc) deletedAccSet.add(a.id);
+        if (row.reference_type === 'expense' && row.reference_id) {
+          deletedAccSet.add(String(row.reference_id));
         }
         await recordTombstone(ownerId, 'inventory_movement', row.id, undefined, tx);
+      }
+      for (const accId of deletedAccSet) {
+        await tx.run(
+          'DELETE FROM accounting_entries WHERE id = ? AND user_id = ?',
+          accId,
+          ownerId
+        );
+        await recordTombstone(ownerId, 'accounting_entry', accId, undefined, tx);
+        deletedAccountingIds.push(accId);
       }
     });
 
@@ -3777,6 +3837,7 @@ async function startServer() {
       ok: true,
       item: updatedItem ? mapItemRow(updatedItem) : null,
       deletedIds,
+      deletedAccountingIds,
     });
   });
 

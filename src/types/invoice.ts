@@ -350,3 +350,33 @@ export interface ClientPortalStatementPayload {
   invoices: InvoiceRecord[];
   defaultCurrency: CurrencyCode;
 }
+
+const INVENTORY_PURCHASE_CATEGORIES = new Set([
+  'inventory purchase',
+  'stock purchase',
+  'ad dollar purchase',
+  'dollar purchase',
+  'পণ্য ক্রয়',
+  'পণ্য ক্রয়',
+  'ডলার ক্রয় (meta ads)',
+  'ডলার ক্রয় (meta ads)',
+]);
+
+/**
+ * Returns true if an expense entry represents an inventory / stock / ad-dollar purchase.
+ * Such purchases are cash outflows (affecting Cash/Wallet balances), NOT P&L operating expenses,
+ * because their cost is already deducted via COGS when the items are sold on invoices.
+ */
+export function isInventoryPurchaseAccountingEntry(entry: AccountingEntryRecord): boolean {
+  if (!entry || entry.entryType !== 'expense') return false;
+  if (entry.linkedMovementId && entry.linkedMovementId.trim()) return true;
+  if (entry.linkedItemId && entry.linkedItemId.trim()) return true;
+  const cat = (entry.category || '').trim().toLowerCase();
+  if (cat && INVENTORY_PURCHASE_CATEGORIES.has(cat)) return true;
+  const title = (entry.title || '').trim().toLowerCase();
+  if (title.startsWith('stock purchase:') || title.startsWith('binance usdt purchase:')) {
+    return true;
+  }
+  return false;
+}
+

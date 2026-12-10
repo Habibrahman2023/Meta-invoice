@@ -32,6 +32,7 @@ import {
   InvoicePaymentMethod,
   InvoiceFilters,
   InvoiceRecord,
+  isInventoryPurchaseAccountingEntry,
   roundCurrency,
 } from '../types/invoice';
 import { FilterPopover } from './FilterPopover';
@@ -723,13 +724,20 @@ export const AccountingView = React.memo(function AccountingView({
 
     let otherIncome = 0;
     let operatingExpenses = 0;
+    let inventoryPurchases = 0;
     let ownerCapital = 0;
     let ownerDrawings = 0;
 
     for (const e of filteredEntries) {
       const amt = Number(e.amount || 0);
       if (e.entryType === 'income') otherIncome += amt;
-      else if (e.entryType === 'expense') operatingExpenses += amt;
+      else if (e.entryType === 'expense') {
+        if (isInventoryPurchaseAccountingEntry(e)) {
+          inventoryPurchases += amt;
+        } else {
+          operatingExpenses += amt;
+        }
+      }
       else if (e.entryType === 'capital') ownerCapital += amt;
       else if (e.entryType === 'drawing') ownerDrawings += amt;
     }
@@ -744,6 +752,7 @@ export const AccountingView = React.memo(function AccountingView({
       totalRevenue,
       cogs: roundCurrency(cogs),
       operatingExpenses: roundCurrency(operatingExpenses),
+      inventoryPurchases: roundCurrency(inventoryPurchases),
       totalExpensesAndCogs,
       cashCollected: roundCurrency(cashCollected + otherIncome),
       netProfit,
@@ -808,7 +817,7 @@ export const AccountingView = React.memo(function AccountingView({
       if (!slot) continue;
       if (e.entryType === 'income') {
         slot.revenue = roundCurrency(slot.revenue + Number(e.amount || 0));
-      } else if (e.entryType === 'expense') {
+      } else if (e.entryType === 'expense' && !isInventoryPurchaseAccountingEntry(e)) {
         slot.expense = roundCurrency(slot.expense + Number(e.amount || 0));
       }
     }
@@ -1344,20 +1353,34 @@ export const AccountingView = React.memo(function AccountingView({
                   </span>
                 </div>
 
-                {(financialSummary.ownerCapital > 0 || financialSummary.ownerDrawings > 0) && (
+                {(financialSummary.inventoryPurchases > 0 ||
+                  financialSummary.ownerCapital > 0 ||
+                  financialSummary.ownerDrawings > 0) && (
                   <div className="pt-2 space-y-1.5 text-xs text-slate-500">
-                    <div className="flex items-center justify-between">
-                      <span>{t('accounting.pnlOwnerCapital')}</span>
-                      <span className="font-mono font-semibold tabular-nums text-slate-700">
-                        +{formatMoney(financialSummary.ownerCapital, currency)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between">
-                      <span>{t('accounting.pnlOwnerDrawings')}</span>
-                      <span className="font-mono font-semibold tabular-nums text-slate-700">
-                        −{formatMoney(financialSummary.ownerDrawings, currency)}
-                      </span>
-                    </div>
+                    {financialSummary.inventoryPurchases > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span>{t('accounting.pnlInventoryPurchases')}</span>
+                        <span className="font-mono font-semibold tabular-nums text-slate-700 whitespace-nowrap">
+                          {formatMoney(financialSummary.inventoryPurchases, currency)}
+                        </span>
+                      </div>
+                    )}
+                    {financialSummary.ownerCapital > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span>{t('accounting.pnlOwnerCapital')}</span>
+                        <span className="font-mono font-semibold tabular-nums text-slate-700 whitespace-nowrap">
+                          +{formatMoney(financialSummary.ownerCapital, currency)}
+                        </span>
+                      </div>
+                    )}
+                    {financialSummary.ownerDrawings > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span>{t('accounting.pnlOwnerDrawings')}</span>
+                        <span className="font-mono font-semibold tabular-nums text-slate-700 whitespace-nowrap">
+                          −{formatMoney(financialSummary.ownerDrawings, currency)}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1458,17 +1481,30 @@ export const AccountingView = React.memo(function AccountingView({
                   </svg>
 
                   <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 mt-3 pt-3 border-t border-slate-200/70">
-                    {monthlyTrend.months.map((m) => (
-                      <div key={m.key} className="text-center">
-                        <p className="text-[11px] font-bold text-slate-500">{m.label}</p>
-                        <p className="text-[11px] font-mono font-semibold tabular-nums text-[#1677FF] truncate">
-                          +{formatMoney(m.revenue, currency)}
-                        </p>
-                        <p className="text-[11px] font-mono tabular-nums text-amber-600 truncate">
-                          -{formatMoney(m.expense, currency)}
-                        </p>
-                      </div>
-                    ))}
+                    {monthlyTrend.months.map((m) => {
+                      const monthNet = roundCurrency(m.revenue - m.expense);
+                      return (
+                        <div key={m.key} className="text-center">
+                          <p className="text-[11px] font-bold text-slate-500">{m.label}</p>
+                          <p className="text-[11px] font-mono font-semibold tabular-nums text-[#1677FF] truncate">
+                            +{formatMoney(m.revenue, currency)}
+                          </p>
+                          <p className="text-[11px] font-mono tabular-nums text-amber-600 truncate">
+                            -{formatMoney(m.expense, currency)}
+                          </p>
+                          <p
+                            className={`text-[11px] font-mono font-bold tabular-nums truncate mt-0.5 ${
+                              monthNet >= 0 ? 'text-emerald-700' : 'text-red-600'
+                            }`}
+                            title={monthNet >= 0 ? t('accounting.kpiNetProfit') : t('accounting.kpiNetLoss')}
+                          >
+                            {monthNet >= 0
+                              ? `+${formatMoney(monthNet, currency)}`
+                              : `-${formatMoney(Math.abs(monthNet), currency)}`}
+                          </p>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

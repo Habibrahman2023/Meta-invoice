@@ -9,6 +9,8 @@ import {
   Rows3,
   Search,
   Trash2,
+  TrendingDown,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import { getSupabaseAccessToken, supabase } from './lib/supabase';
@@ -76,6 +78,7 @@ import {
   InvoicePaymentRecord,
   InvoiceRecord,
   InvoiceStatus,
+  isInventoryPurchaseAccountingEntry,
   roundCurrency,
   StaffMember,
   TemplateId,
@@ -1603,6 +1606,33 @@ function InvoiceWorkspace({
     let paidCount = 0;
     let unpaidAmount = 0;
     let unpaidCount = 0;
+    let invoicedSales = 0;
+    let cogs = 0;
+
+    const itemById = new Map<string, CatalogItem>();
+    const itemByName = new Map<string, CatalogItem>();
+    for (const it of items) {
+      itemById.set(it.id, it);
+      if (it.name) {
+        itemByName.set(it.name.trim().toLowerCase(), it);
+      }
+    }
+
+    const movementCostByInvoiceItem = new Map<string, Map<string, number>>();
+    for (const mov of inventoryMovements) {
+      if (mov.referenceType !== 'invoice' || !mov.referenceId || !mov.itemId) continue;
+      const cost =
+        Number(mov.totalCost || 0) > 0
+          ? Number(mov.totalCost)
+          : Math.abs(Number(mov.quantityDelta || 0)) * Number(mov.unitCost || 0);
+      if (cost <= 0) continue;
+      let itemMap = movementCostByInvoiceItem.get(mov.referenceId);
+      if (!itemMap) {
+        itemMap = new Map<string, number>();
+        movementCostByInvoiceItem.set(mov.referenceId, itemMap);
+      }
+      itemMap.set(mov.itemId, roundCurrency((itemMap.get(mov.itemId) || 0) + cost));
+    }
 
     for (const inv of kpiFilteredInvoices) {
       const effectiveStatus = getEffectiveInvoiceStatus(inv);
@@ -1616,7 +1646,62 @@ function InvoiceWorkspace({
         unpaidAmount += getInvoiceBalanceDue(inv);
         unpaidCount += 1;
       }
+
+      if (inv.docType !== 'estimate') {
+        invoicedSales += Number(inv.totalAmount || 0);
+        const invMovMap = movementCostByInvoiceItem.get(inv.id);
+        const usedMovItemIds = new Set<string>();
+        let invCogs = 0;
+        for (const li of inv.lineItems || []) {
+          const qty = Math.max(0, Number(li.quantity || 0));
+          const matched =
+            (li.itemId ? itemById.get(li.itemId) : undefined) ||
+            itemByName.get((li.name || '').trim().toLowerCase());
+          const resolvedItemId = li.itemId || matched?.id;
+          const movCost = resolvedItemId && invMovMap ? invMovMap.get(resolvedItemId) : undefined;
+          if (movCost !== undefined && resolvedItemId && !usedMovItemIds.has(resolvedItemId)) {
+            invCogs += movCost;
+            usedMovItemIds.add(resolvedItemId);
+          } else if (matched && (matched.trackStock || Number(matched.costPrice || 0) > 0)) {
+            invCogs += qty * Number(matched.costPrice || 0);
+          }
+        }
+        if (invMovMap) {
+          for (const [mid, mCost] of invMovMap.entries()) {
+            if (!usedMovItemIds.has(mid)) {
+              invCogs += mCost;
+            }
+          }
+        }
+        cogs += invCogs;
+      }
     }
+
+    const canIncludeAccounting =
+      (user?.role === 'owner' || user?.role === 'manager') &&
+      !filters.clientId &&
+      !filters.search.trim() &&
+      !filters.amount;
+
+    let otherIncome = 0;
+    let operatingExpenses = 0;
+    if (canIncludeAccounting) {
+      for (const entry of accountingEntries) {
+        if (entry.currency !== displayCurrency) continue;
+        if (filters.dateFrom && entry.entryDate < filters.dateFrom) continue;
+        if (filters.dateTo && entry.entryDate > filters.dateTo) continue;
+        const amt = Number(entry.amount || 0);
+        if (entry.entryType === 'income') otherIncome += amt;
+        else if (entry.entryType === 'expense' && !isInventoryPurchaseAccountingEntry(entry)) {
+          operatingExpenses += amt;
+        }
+      }
+    }
+
+    const totalRevenue = roundCurrency(invoicedSales + otherIncome);
+    const totalCost = roundCurrency(cogs + operatingExpenses);
+    const netProfit = roundCurrency(totalRevenue - totalCost);
+
     return {
       overallAmount: roundCurrency(overallAmount),
       overallCount: kpiFilteredInvoices.length,
@@ -1624,8 +1709,23 @@ function InvoiceWorkspace({
       paidCount,
       unpaidAmount: roundCurrency(unpaidAmount),
       unpaidCount,
+      totalCost,
+      netProfit,
+      includesOperatingExpenses: canIncludeAccounting,
     };
-  }, [kpiFilteredInvoices]);
+  }, [
+    kpiFilteredInvoices,
+    items,
+    inventoryMovements,
+    accountingEntries,
+    displayCurrency,
+    filters.clientId,
+    filters.search,
+    filters.amount,
+    filters.dateFrom,
+    filters.dateTo,
+    user?.role,
+  ]);
 
   const dueCustomerRows = useMemo<DueCustomerRow[]>(() => {
     const clientMap = new Map(clients.map((c) => [c.id, c]));
@@ -2855,15 +2955,54 @@ function InvoiceWorkspace({
         setProfiles(nextProfiles);
         persistWorkspaceCache(user, { profiles: nextProfiles });
       } else if (deleteTarget.kind === 'catalogItem') {
+        const deletedItemId = deleteTarget.item.id;
+        const deletedMovIdSet = new Set<string>(
+          inventoryMovementsRef.current
+            .filter((m) => m.itemId === deletedItemId)
+            .map((m) => m.id)
+        );
+        const deletedAccIdSet = new Set<string>(
+          accountingEntriesRef.current
+            .filter(
+              (e) =>
+                e.linkedItemId === deletedItemId ||
+                (e.linkedMovementId && deletedMovIdSet.has(e.linkedMovementId))
+            )
+            .map((e) => e.id)
+        );
+        for (const m of inventoryMovementsRef.current) {
+          if (m.itemId === deletedItemId && m.referenceType === 'expense' && m.referenceId) {
+            deletedAccIdSet.add(m.referenceId);
+          }
+        }
         try {
-          if (user.authMode === 'mobile') await apiClient.deleteItem(deleteTarget.item.id);
-          else {
-            await supabaseClient.deleteItem(deleteTarget.item.id);
+          if (user.authMode === 'mobile') {
+            const res = await apiClient.deleteItem(deletedItemId);
+            for (const mid of res?.deletedMovementIds || []) deletedMovIdSet.add(mid);
+            for (const aid of res?.deletedAccountingIds || []) deletedAccIdSet.add(aid);
+          } else {
+            const res = await supabaseClient.deleteItem(deletedItemId);
+            for (const mid of res?.deletedMovementIds || []) deletedMovIdSet.add(mid);
+            for (const aid of res?.deletedAccountingIds || []) deletedAccIdSet.add(aid);
             pendingDeletes.push({
               entityType: 'item',
-              entityId: deleteTarget.item.id,
+              entityId: deletedItemId,
               deletedAt: nowIso,
             });
+            for (const mid of deletedMovIdSet) {
+              pendingDeletes.push({
+                entityType: 'inventory_movement',
+                entityId: mid,
+                deletedAt: nowIso,
+              });
+            }
+            for (const aid of deletedAccIdSet) {
+              pendingDeletes.push({
+                entityType: 'accounting_entry',
+                entityId: aid,
+                deletedAt: nowIso,
+              });
+            }
           }
           showToast(t('toast.itemDeleted'));
         } catch (err: any) {
@@ -2872,14 +3011,26 @@ function InvoiceWorkspace({
             workspaceKey: cacheKey,
             authMode: user.authMode,
             kind: 'delete_item',
-            targetId: deleteTarget.item.id,
+            targetId: deletedItemId,
           });
           setPendingSyncCount((c) => c + 1);
           showToast(t('pwa.savedOffline'));
         }
-        const nextItems = items.filter((i) => i.id !== deleteTarget.item.id);
+        const nextItems = items.filter((i) => i.id !== deletedItemId);
+        const nextMovements = inventoryMovementsRef.current.filter(
+          (m) => !deletedMovIdSet.has(m.id)
+        );
+        const nextEntries = accountingEntriesRef.current.filter(
+          (e) => !deletedAccIdSet.has(e.id)
+        );
         setItems(nextItems);
-        persistWorkspaceCache(user, { items: nextItems });
+        setInventoryMovements(nextMovements);
+        setAccountingEntries(nextEntries);
+        persistWorkspaceCache(user, {
+          items: nextItems,
+          inventoryMovements: nextMovements,
+          accountingEntries: nextEntries,
+        });
       } else if (deleteTarget.kind === 'staff') {
         if (user.authMode === 'mobile') {
           await apiClient.deleteStaff(deleteTarget.item.id);
@@ -2902,16 +3053,33 @@ function InvoiceWorkspace({
       } else if (deleteTarget.kind === 'inventoryMovement') {
         const mov = deleteTarget.item;
         let deletedIds: string[] = [mov.id];
+        const deletedAccIdSet = new Set<string>();
+        if (mov.referenceType === 'expense' && mov.referenceId) {
+          deletedAccIdSet.add(mov.referenceId);
+        }
+        for (const e of accountingEntriesRef.current) {
+          if (e.linkedMovementId && e.linkedMovementId === mov.id) {
+            deletedAccIdSet.add(e.id);
+          }
+        }
         try {
           if (user.authMode === 'mobile') {
             const res = await apiClient.deleteInventoryMovement(mov.id);
             if (Array.isArray(res?.deletedIds) && res.deletedIds.length > 0) {
               deletedIds = res.deletedIds;
             }
+            for (const aid of res?.deletedAccountingIds || []) deletedAccIdSet.add(aid);
           } else {
             const res = await supabaseClient.deleteInventoryMovement(mov.id);
             if (Array.isArray(res?.deletedIds) && res.deletedIds.length > 0) {
               deletedIds = res.deletedIds;
+            }
+            for (const aid of res?.deletedAccountingIds || []) deletedAccIdSet.add(aid);
+            const delMovSet = new Set(deletedIds);
+            for (const e of accountingEntriesRef.current) {
+              if (e.linkedMovementId && delMovSet.has(e.linkedMovementId)) {
+                deletedAccIdSet.add(e.id);
+              }
             }
             for (const delId of deletedIds) {
               pendingDeletes.push({
@@ -2920,10 +3088,10 @@ function InvoiceWorkspace({
                 deletedAt: nowIso,
               });
             }
-            if (mov.referenceType === 'expense' && mov.referenceId) {
+            for (const aid of deletedAccIdSet) {
               pendingDeletes.push({
                 entityType: 'accounting_entry',
-                entityId: mov.referenceId,
+                entityId: aid,
                 deletedAt: nowIso,
               });
             }
@@ -2975,7 +3143,9 @@ function InvoiceWorkspace({
               )
             : itemsRef.current;
         const nextEntries = accountingEntriesRef.current.filter(
-          (e) => !e.linkedMovementId || !delIdSet.has(e.linkedMovementId)
+          (e) =>
+            !deletedAccIdSet.has(e.id) &&
+            (!e.linkedMovementId || !delIdSet.has(e.linkedMovementId))
         );
         setInventoryMovements(nextMovements);
         setItems(nextItems);
@@ -3493,8 +3663,8 @@ function InvoiceWorkspace({
               </div>
             </header>
 
-            {/* 4-Card KPI & Quick Manual Action Strip */}
-            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 xl:gap-5">
+            {/* 5-Card KPI & Quick Manual Action Strip */}
+            <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3.5 xl:gap-4">
               {/* Card 1: Overall */}
               <div
                 onClick={() => {
@@ -3509,7 +3679,7 @@ function InvoiceWorkspace({
                     setActiveNav('invoices');
                   }
                 }}
-                className="rounded-[24px] bg-[#1677FF] text-white p-4 xl:p-6 flex flex-col justify-between min-h-[185px] xl:min-h-[205px] hover:bg-[#126AE8] transition-colors cursor-pointer group"
+                className="rounded-[24px] bg-[#1677FF] text-white p-4 xl:p-5 flex flex-col justify-between min-h-[185px] xl:min-h-[205px] hover:bg-[#126AE8] transition-colors cursor-pointer group"
               >
                 <div className="flex items-center justify-between">
                   <div className="w-10 h-10 xl:w-11 xl:h-11 rounded-full bg-white/20 flex items-center justify-center">
@@ -3521,7 +3691,7 @@ function InvoiceWorkspace({
                 <div className="my-3 xl:my-4">
                   <p className="text-lg xl:text-xl font-bold tracking-tight">{t('kpi.overall')}</p>
                   <p className="text-xs text-blue-100 mt-1">{t('kpi.totalAmount')}</p>
-                  <p className="text-xl lg:text-[22px] xl:text-[28px] font-extrabold font-mono tabular-nums tracking-tight mt-0.5 truncate">
+                  <p className="text-xl lg:text-[22px] xl:text-[24px] 2xl:text-[26px] font-extrabold font-mono tabular-nums tracking-tight mt-0.5 truncate">
                     {formatMoney(summary.overallAmount, displayCurrency)}
                   </p>
                 </div>
@@ -3548,7 +3718,7 @@ function InvoiceWorkspace({
                     setActiveNav('invoices');
                   }
                 }}
-                className="rounded-[24px] bg-[#F4F5F7] text-slate-900 p-4 xl:p-6 flex flex-col justify-between min-h-[185px] xl:min-h-[205px] hover:bg-[#ECEEF2] transition-colors cursor-pointer group"
+                className="rounded-[24px] bg-[#F4F5F7] text-slate-900 p-4 xl:p-5 flex flex-col justify-between min-h-[185px] xl:min-h-[205px] hover:bg-[#ECEEF2] transition-colors cursor-pointer group"
               >
                 <div className="flex items-center justify-between">
                   <div className="w-10 h-10 xl:w-11 xl:h-11 rounded-full bg-white flex items-center justify-center">
@@ -3560,7 +3730,7 @@ function InvoiceWorkspace({
                 <div className="my-3 xl:my-4">
                   <p className="text-lg xl:text-xl font-bold tracking-tight text-slate-900">{t('kpi.paid')}</p>
                   <p className="text-xs text-slate-500 mt-1">{t('kpi.totalAmount')}</p>
-                  <p className="text-xl lg:text-[22px] xl:text-[28px] font-extrabold font-mono tabular-nums tracking-tight text-[#16A34A] mt-0.5 truncate">
+                  <p className="text-xl lg:text-[22px] xl:text-[24px] 2xl:text-[26px] font-extrabold font-mono tabular-nums tracking-tight text-[#16A34A] mt-0.5 truncate">
                     {formatMoney(summary.paidAmount, displayCurrency)}
                   </p>
                 </div>
@@ -3587,7 +3757,7 @@ function InvoiceWorkspace({
                     setActiveNav('invoices');
                   }
                 }}
-                className="rounded-[24px] bg-[#F4F5F7] text-slate-900 p-4 xl:p-6 flex flex-col justify-between min-h-[185px] xl:min-h-[205px] hover:bg-[#ECEEF2] transition-colors cursor-pointer group"
+                className="rounded-[24px] bg-[#F4F5F7] text-slate-900 p-4 xl:p-5 flex flex-col justify-between min-h-[185px] xl:min-h-[205px] hover:bg-[#ECEEF2] transition-colors cursor-pointer group"
               >
                 <div className="flex items-center justify-between">
                   <div className="w-10 h-10 xl:w-11 xl:h-11 rounded-full bg-white flex items-center justify-center">
@@ -3601,7 +3771,7 @@ function InvoiceWorkspace({
                     {t('kpi.unpaid')}
                   </p>
                   <p className="text-xs text-slate-500 mt-1">{t('kpi.totalAmount')}</p>
-                  <p className="text-xl lg:text-[22px] xl:text-[28px] font-extrabold font-mono tabular-nums tracking-tight text-[#DC2626] mt-0.5 truncate">
+                  <p className="text-xl lg:text-[22px] xl:text-[24px] 2xl:text-[26px] font-extrabold font-mono tabular-nums tracking-tight text-[#DC2626] mt-0.5 truncate">
                     {formatMoney(summary.unpaidAmount, displayCurrency)}
                   </p>
                 </div>
@@ -3614,8 +3784,67 @@ function InvoiceWorkspace({
                 </div>
               </div>
 
-              {/* Card 4: Obsidian Black Quick Manual Action Card */}
-              <div className="rounded-[24px] bg-[#08090C] text-white p-4 xl:p-6 flex flex-col items-center justify-center text-center min-h-[185px] xl:min-h-[205px]">
+              {/* Card 4: Net Profit */}
+              <div
+                onClick={() => {
+                  if (canManage) setActiveNav('accounting');
+                }}
+                role={canManage ? 'button' : undefined}
+                tabIndex={canManage ? 0 : undefined}
+                onKeyDown={(e) => {
+                  if (canManage && (e.key === 'Enter' || e.key === ' ')) {
+                    setActiveNav('accounting');
+                  }
+                }}
+                className={`rounded-[24px] bg-[#F4F5F7] text-slate-900 p-4 xl:p-5 flex flex-col justify-between min-h-[185px] xl:min-h-[205px] transition-colors ${
+                  canManage ? 'hover:bg-[#ECEEF2] cursor-pointer group' : ''
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <div className="w-10 h-10 xl:w-11 xl:h-11 rounded-full bg-white flex items-center justify-center">
+                    {summary.netProfit >= 0 ? (
+                      <TrendingUp className="w-5 h-5 text-[#059669]" />
+                    ) : (
+                      <TrendingDown className="w-5 h-5 text-[#DC2626]" />
+                    )}
+                  </div>
+                  {canManage && (
+                    <ArrowUpRight className="w-5 h-5 text-slate-700 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
+                  )}
+                </div>
+
+                <div className="my-3 xl:my-4">
+                  <p className="text-lg xl:text-xl font-bold tracking-tight text-slate-900">
+                    {summary.netProfit >= 0 ? t('kpi.netProfit') : t('kpi.netLoss')}
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1 truncate">
+                    {summary.includesOperatingExpenses
+                      ? t('kpi.afterCostAndExp')
+                      : t('kpi.afterItemCost')}
+                  </p>
+                  <p
+                    className={`text-xl lg:text-[22px] xl:text-[24px] 2xl:text-[26px] font-extrabold font-mono tabular-nums tracking-tight mt-0.5 truncate ${
+                      summary.netProfit >= 0 ? 'text-[#059669]' : 'text-[#DC2626]'
+                    }`}
+                  >
+                    {summary.netProfit < 0
+                      ? `-${formatMoney(Math.abs(summary.netProfit), displayCurrency)}`
+                      : formatMoney(summary.netProfit, displayCurrency)}
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                  <span className="truncate">
+                    {summary.includesOperatingExpenses ? t('kpi.costAndExp') : t('kpi.itemCost')}
+                  </span>
+                  <span className="text-sm font-bold text-slate-900 font-mono tabular-nums whitespace-nowrap">
+                    {formatMoney(summary.totalCost, displayCurrency)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Card 5: Obsidian Black Quick Manual Action Card */}
+              <div className="rounded-[24px] bg-[#08090C] text-white p-4 xl:p-5 flex flex-col items-center justify-center text-center min-h-[185px] xl:min-h-[205px] sm:col-span-2 lg:col-span-2 xl:col-span-1">
                 <div className="w-11 h-11 xl:w-12 xl:h-12 rounded-2xl bg-[#1677FF] flex items-center justify-center mb-3 shadow-lg shadow-blue-600/30">
                   <FilePlus2 className="w-5 h-5 xl:w-6 xl:h-6 text-white" />
                 </div>
