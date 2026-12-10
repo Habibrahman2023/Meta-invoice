@@ -31,11 +31,12 @@ import { tEn, TranslationKey, useLanguage } from '../lib/i18n';
 import { getClientDotClass, PrettySelect } from './PrettySelect';
 import { downloadInvoicePdf } from './InvoiceTemplates';
 import {
+  buildDirectClientPortalUrl,
+  buildPublicInvoiceUrl,
   buildWhatsAppUrl,
   copyInvoiceAsImage,
   downloadInvoiceAsImage,
   renderBulkPaymentReceiptWhatsAppMessage,
-  renderPaymentReceiptWhatsAppMessage,
   WhatsAppIcon,
 } from '../lib/shareUtils';
 
@@ -846,8 +847,8 @@ export function PaymentReceiptModal({
 
   if (!invoice || !payment) return null;
 
-  // Detect whether this receipt number spans multiple invoices for the same client (FIFO bulk payment)
-  const clientScopeInvoices =
+  // Collect all non-draft invoices for this client & currency (ensuring the active invoice is included)
+  const rawScopeInvoices =
     allClientInvoices && allClientInvoices.length > 0
       ? allClientInvoices.filter(
           (inv) =>
@@ -857,15 +858,15 @@ export function PaymentReceiptModal({
         )
       : [invoice];
 
-  const groupedAllocations: Array<{
-    invoice: InvoiceRecord;
-    payment: InvoicePaymentRecord;
-    allocated: number;
-    remainingAfter: number;
-  }> = [];
+  const clientScopeInvoices = rawScopeInvoices.some((inv) => inv.id === invoice.id)
+    ? rawScopeInvoices
+    : [...rawScopeInvoices, invoice];
 
+  const sortedScope = sortInvoicesOldestFirst(clientScopeInvoices);
+
+  // Determine how much was deducted from each invoice under this receipt number
+  const allocatedByInvoiceId = new Map<string, number>();
   if (payment.receiptNumber) {
-    const sortedScope = sortInvoicesOldestFirst(clientScopeInvoices);
     for (const inv of sortedScope) {
       const matchingPays = (inv.payments || []).filter(
         (p) => p.receiptNumber === payment.receiptNumber
@@ -874,64 +875,91 @@ export function PaymentReceiptModal({
         const allocated = roundCurrency(
           matchingPays.reduce((sum, p) => sum + Number(p.amount || 0), 0)
         );
-        groupedAllocations.push({
-          invoice: inv,
-          payment: matchingPays[0],
-          allocated,
-          remainingAfter: getInvoiceBalanceDue(inv),
-        });
+        if (allocated > 0) {
+          allocatedByInvoiceId.set(inv.id, allocated);
+        }
       }
     }
   }
 
+  // Fallback if the active invoice's payment wasn't matched by receiptNumber
+  if ((allocatedByInvoiceId.get(invoice.id) || 0) <= 0 && Number(payment.amount || 0) > 0) {
+    allocatedByInvoiceId.set(invoice.id, roundCurrency(Number(payment.amount || 0)));
+  }
+
+  const groupedAllocations: Array<{
+    invoice: InvoiceRecord;
+    allocated: number;
+    remainingAfter: number;
+  }> = [];
+
+  const otherDueInvoices: Array<{
+    invoice: InvoiceRecord;
+    allocated: number;
+    remainingAfter: number;
+  }> = [];
+
+  for (const inv of sortedScope) {
+    const allocated = allocatedByInvoiceId.get(inv.id) || 0;
+    const remainingAfter = getInvoiceBalanceDue(inv);
+    if (allocated > 0) {
+      groupedAllocations.push({
+        invoice: inv,
+        allocated,
+        remainingAfter,
+      });
+    } else if (remainingAfter > 0) {
+      otherDueInvoices.push({
+        invoice: inv,
+        allocated: 0,
+        remainingAfter,
+      });
+    }
+  }
+
+  // Unified rows: deducted invoice(s) first (oldest-first), then all other open due invoices (oldest-first)
+  const receiptTableRows = [...groupedAllocations, ...otherDueInvoices];
+
   const isCombined = groupedAllocations.length > 1;
-  const totalReceivedInSlip = isCombined
-    ? roundCurrency(groupedAllocations.reduce((sum, item) => sum + item.allocated, 0))
-    : payment.amount;
+  const totalReceivedInSlip =
+    groupedAllocations.length > 0
+      ? roundCurrency(groupedAllocations.reduce((sum, item) => sum + item.allocated, 0))
+      : roundCurrency(Number(payment.amount || 0));
 
-  const paidTotal = getInvoicePaidAmount(invoice);
-  const balanceDue = getInvoiceBalanceDue(invoice);
-
-  const currentClientTotalDue = isCombined
-    ? roundCurrency(
-        clientScopeInvoices.reduce((sum, inv) => sum + getInvoiceBalanceDue(inv), 0)
-      )
-    : balanceDue;
-  const previousClientTotalDue = isCombined
-    ? roundCurrency(currentClientTotalDue + totalReceivedInSlip)
-    : roundCurrency(balanceDue + payment.amount);
+  const currentClientTotalDue = roundCurrency(
+    clientScopeInvoices.reduce((sum, inv) => sum + getInvoiceBalanceDue(inv), 0)
+  );
+  const previousClientTotalDue = roundCurrency(currentClientTotalDue + totalReceivedInSlip);
 
   const methodLabel = getPaymentMethodLabel(payment.method, t);
   const slipMethodLabel = getPaymentMethodLabel(payment.method, tEn);
-  const isSettled = isCombined ? currentClientTotalDue <= 0 : balanceDue <= 0;
+  const isSettled = currentClientTotalDue <= 0;
 
-  const waMessage = isCombined
-    ? renderBulkPaymentReceiptWhatsAppMessage({
-        receiptNumber: payment.receiptNumber,
-        paymentDate: payment.paymentDate,
-        methodLabel,
-        reference: payment.reference,
-        currency: invoice.currency,
-        totalReceived: totalReceivedInSlip,
-        previousTotalDue: previousClientTotalDue,
-        remainingTotalDue: currentClientTotalDue,
-        allocations: groupedAllocations.map((item) => ({
-          invoiceNumber: item.invoice.invoiceNumber,
-          allocated: item.allocated,
-          remainingAfter: item.remainingAfter,
-        })),
-        businessName: profile?.name || invoice.profileName,
-        clientName: client?.name || invoice.clientName,
-        lang,
-      })
-    : renderPaymentReceiptWhatsAppMessage({
-        invoice,
-        payment,
-        businessName: profile?.name || invoice.profileName,
-        clientName: client?.name || invoice.clientName,
-        methodLabel,
-        lang,
-      });
+  const waMessage = renderBulkPaymentReceiptWhatsAppMessage({
+    receiptNumber: payment.receiptNumber,
+    paymentDate: payment.paymentDate,
+    methodLabel,
+    reference: payment.reference,
+    currency: invoice.currency,
+    totalReceived: totalReceivedInSlip,
+    previousTotalDue: previousClientTotalDue,
+    remainingTotalDue: currentClientTotalDue,
+    isCombined,
+    allocations: groupedAllocations.map((item) => ({
+      invoiceNumber: item.invoice.invoiceNumber,
+      allocated: item.allocated,
+      remainingAfter: item.remainingAfter,
+    })),
+    otherDueInvoices: otherDueInvoices.map((item) => ({
+      invoiceNumber: item.invoice.invoiceNumber,
+      balanceDue: item.remainingAfter,
+    })),
+    directPortalUrl: buildDirectClientPortalUrl(client?.portalToken),
+    publicInvoiceUrl: buildPublicInvoiceUrl(invoice.shareToken),
+    businessName: profile?.name || invoice.profileName,
+    clientName: client?.name || invoice.clientName,
+    lang,
+  });
   const whatsappUrl = buildWhatsAppUrl(client?.phoneNumber, waMessage);
 
   const fileStem = isCombined
@@ -1170,130 +1198,114 @@ export function PaymentReceiptModal({
                   </div>
                 </div>
 
-                {/* Combined Multi-Invoice Breakdown Table OR Single-Invoice Summary */}
-                {isCombined ? (
-                  <>
-                    <div className="space-y-2">
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                        {tEn('receipt.allocationBreakdown')}
-                      </p>
-                      <div className="border border-slate-200 rounded-xl overflow-hidden">
-                        <table className="w-full border-collapse text-xs">
-                          <thead>
-                            <tr className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-200">
-                              <th className="py-2 pl-3 pr-2 text-left">
-                                {tEn('receipt.colInvoice')}
-                              </th>
-                              <th className="py-2 px-2 text-right">
-                                {tEn('receipt.colBill')}
-                              </th>
-                              <th className="py-2 px-2 text-right">
-                                {tEn('receipt.colPaidNow')}
-                              </th>
-                              <th className="py-2 pl-2 pr-3 text-right">
-                                {tEn('receipt.colBalance')}
-                              </th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-200/80">
-                            {groupedAllocations.map((item) => (
-                              <tr key={item.invoice.id}>
-                                <td className="py-2.5 pl-3 pr-2">
-                                  <p className="font-mono font-bold text-slate-900">
-                                    {item.invoice.invoiceNumber}
-                                  </p>
-                                  <p className="text-[10px] text-slate-500 font-mono">
-                                    {formatDisplayDate(item.invoice.issueDate)}
-                                  </p>
-                                </td>
-                                <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
-                                  {formatMoney(item.invoice.totalAmount, invoice.currency)}
-                                </td>
-                                <td className="py-2.5 px-2 text-right font-mono font-bold tabular-nums text-emerald-700 whitespace-nowrap">
-                                  {formatMoney(item.allocated, invoice.currency)}
-                                </td>
-                                <td className="py-2.5 pl-2 pr-3 text-right font-mono font-bold tabular-nums whitespace-nowrap">
-                                  {item.remainingAfter <= 0 ? (
-                                    <span className="text-emerald-700">
-                                      {tEn('payments.fifoFullyPaid')}
-                                    </span>
-                                  ) : (
-                                    <span className="text-red-600">
-                                      {formatMoney(item.remainingAfter, invoice.currency)}
+                {/* Unified Invoices & Due Breakdown Table (Deducted + All Open Due Invoices) */}
+                <div className="space-y-2">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    {tEn('receipt.invoicesAndDuesBreakdown')}
+                  </p>
+                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    <table className="w-full border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-200">
+                          <th className="py-2 pl-3 pr-2 text-left">
+                            {tEn('receipt.colInvoice')}
+                          </th>
+                          <th className="py-2 px-2 text-right">
+                            {tEn('receipt.colBill')}
+                          </th>
+                          <th className="py-2 px-2 text-right">
+                            {tEn('receipt.colPaidNow')}
+                          </th>
+                          <th className="py-2 pl-2 pr-3 text-right">
+                            {tEn('receipt.colBalance')}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/80">
+                        {receiptTableRows.map((row) => {
+                          const isDeducted = row.allocated > 0;
+                          return (
+                            <tr
+                              key={row.invoice.id}
+                              className={isDeducted ? 'bg-emerald-50/60' : 'bg-white'}
+                            >
+                              <td className="py-2.5 pl-3 pr-2">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-mono font-bold text-slate-900">
+                                    {row.invoice.invoiceNumber}
+                                  </span>
+                                  {isDeducted && (
+                                    <span className="inline-block px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-bold uppercase tracking-wide">
+                                      {tEn('receipt.deductedTag')}
                                     </span>
                                   )}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-
-                    {/* Customer Overall Running Balance Summary */}
-                    <div className="border-t border-b border-slate-200 py-4 grid grid-cols-3 gap-3 text-center">
-                      <div>
-                        <p className="text-[11px] font-medium text-slate-500">
-                          {tEn('receipt.previousTotalDue')}
-                        </p>
-                        <p className="font-mono font-bold text-slate-900 text-sm sm:text-base tabular-nums mt-0.5">
-                          {formatMoney(previousClientTotalDue, invoice.currency)}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[11px] font-medium text-slate-500">
-                          {tEn('receipt.paidInThisSlip')}
-                        </p>
-                        <p className="font-mono font-bold text-emerald-700 text-sm sm:text-base tabular-nums mt-0.5">
-                          {formatMoney(totalReceivedInSlip, invoice.currency)}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[11px] font-medium text-slate-500">
-                          {tEn('receipt.currentTotalDue')}
-                        </p>
-                        <p
-                          className={`font-mono font-bold text-sm sm:text-base tabular-nums mt-0.5 ${
-                            currentClientTotalDue > 0 ? 'text-red-600' : 'text-emerald-700'
-                          }`}
-                        >
-                          {formatMoney(currentClientTotalDue, invoice.currency)}
-                        </p>
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  <div className="border-t border-b border-slate-200 py-4 grid grid-cols-3 gap-3 text-center">
-                    <div>
-                      <p className="text-[11px] font-medium text-slate-500">
-                        {tEn('receipt.invoiceTotal')}
-                      </p>
-                      <p className="font-mono font-bold text-slate-900 text-sm sm:text-base tabular-nums mt-0.5">
-                        {formatMoney(invoice.totalAmount, invoice.currency)}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[11px] font-medium text-slate-500">
-                        {tEn('receipt.totalPaid')}
-                      </p>
-                      <p className="font-mono font-bold text-emerald-700 text-sm sm:text-base tabular-nums mt-0.5">
-                        {formatMoney(paidTotal, invoice.currency)}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="text-[11px] font-medium text-slate-500">
-                        {tEn('receipt.remainingDue')}
-                      </p>
-                      <p
-                        className={`font-mono font-bold text-sm sm:text-base tabular-nums mt-0.5 ${
-                          balanceDue > 0 ? 'text-red-600' : 'text-emerald-700'
-                        }`}
-                      >
-                        {formatMoney(balanceDue, invoice.currency)}
-                      </p>
-                    </div>
+                                </div>
+                                <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+                                  {formatDisplayDate(row.invoice.issueDate)}
+                                </p>
+                              </td>
+                              <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                                {formatMoney(row.invoice.totalAmount, invoice.currency)}
+                              </td>
+                              <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap">
+                                {isDeducted ? (
+                                  <span className="font-bold text-emerald-700">
+                                    -{formatMoney(row.allocated, invoice.currency)}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 pl-2 pr-3 text-right font-mono font-bold tabular-nums whitespace-nowrap">
+                                {row.remainingAfter <= 0 ? (
+                                  <span className="text-emerald-700">
+                                    {tEn('payments.fifoFullyPaid')}
+                                  </span>
+                                ) : (
+                                  <span className="text-red-600">
+                                    {formatMoney(row.remainingAfter, invoice.currency)}
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
                   </div>
-                )}
+                </div>
+
+                {/* Customer Overall Running Balance Summary */}
+                <div className="border-t border-b border-slate-200 py-4 grid grid-cols-3 gap-3 text-center">
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500">
+                      {tEn('receipt.previousTotalDue')}
+                    </p>
+                    <p className="font-mono font-bold text-slate-900 text-sm sm:text-base tabular-nums mt-0.5">
+                      {formatMoney(previousClientTotalDue, invoice.currency)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500">
+                      {tEn('receipt.paidInThisSlip')}
+                    </p>
+                    <p className="font-mono font-bold text-emerald-700 text-sm sm:text-base tabular-nums mt-0.5">
+                      {formatMoney(totalReceivedInSlip, invoice.currency)}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500">
+                      {tEn('receipt.currentTotalDue')}
+                    </p>
+                    <p
+                      className={`font-mono font-bold text-sm sm:text-base tabular-nums mt-0.5 ${
+                        currentClientTotalDue > 0 ? 'text-red-600' : 'text-emerald-700'
+                      }`}
+                    >
+                      {formatMoney(currentClientTotalDue, invoice.currency)}
+                    </p>
+                  </div>
+                </div>
 
                 {/* Signatures & Footer */}
                 <div className="flex items-end justify-between gap-6 pt-4">

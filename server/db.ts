@@ -225,6 +225,7 @@ function bootstrapSqliteSchema(sqlite: Database.Database) {
       phone_number TEXT NOT NULL DEFAULT '',
       email TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
+      portal_token TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -388,6 +389,25 @@ function bootstrapSqliteSchema(sqlite: Database.Database) {
     const updStmt = sqlite.prepare(`UPDATE invoices SET share_token = ? WHERE id = ?`);
     for (const row of missingTokens) {
       updStmt.run(generateShareToken(), row.id);
+    }
+  }
+
+  const existingClientCols = new Set(
+    (sqlite.prepare('PRAGMA table_info(clients)').all() as Array<{ name: string }>).map(
+      (c) => c.name
+    )
+  );
+  if (!existingClientCols.has('portal_token')) {
+    sqlite.exec(`ALTER TABLE clients ADD COLUMN portal_token TEXT NOT NULL DEFAULT ''`);
+  }
+  sqlite.exec(`CREATE INDEX IF NOT EXISTS idx_clients_portal_token ON clients(portal_token)`);
+  const missingClientTokens = sqlite
+    .prepare(`SELECT id FROM clients WHERE portal_token IS NULL OR portal_token = ''`)
+    .all() as Array<{ id: string }>;
+  if (missingClientTokens.length > 0) {
+    const updCliStmt = sqlite.prepare(`UPDATE clients SET portal_token = ? WHERE id = ?`);
+    for (const row of missingClientTokens) {
+      updCliStmt.run(generateShareToken(), row.id);
     }
   }
 
@@ -666,9 +686,11 @@ async function bootstrapPostgresSchema(pool: pg.Pool): Promise<void> {
         phone_number TEXT NOT NULL DEFAULT '',
         email TEXT NOT NULL DEFAULT '',
         notes TEXT NOT NULL DEFAULT '',
+        portal_token TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL DEFAULT (to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
         updated_at TEXT NOT NULL DEFAULT (to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
       );
+      ALTER TABLE invoice_app.clients ADD COLUMN IF NOT EXISTS portal_token TEXT NOT NULL DEFAULT '';
 
       CREATE TABLE IF NOT EXISTS invoice_app.catalog_items (
         id TEXT PRIMARY KEY,
@@ -916,6 +938,7 @@ async function bootstrapPostgresSchema(pool: pg.Pool): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_profiles_user_updated ON invoice_app.business_profiles(user_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_clients_user_created ON invoice_app.clients(user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_clients_user_updated ON invoice_app.clients(user_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_clients_portal_token ON invoice_app.clients(portal_token);
       CREATE INDEX IF NOT EXISTS idx_items_user_created ON invoice_app.catalog_items(user_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_items_user_updated ON invoice_app.catalog_items(user_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_accounting_entries_user_updated ON invoice_app.accounting_entries(user_id, updated_at DESC);
@@ -939,6 +962,15 @@ async function bootstrapPostgresSchema(pool: pg.Pool): Promise<void> {
     );
     for (const row of missingPgTokens.rows) {
       await client.query(`UPDATE invoice_app.invoices SET share_token = $1 WHERE id = $2`, [
+        generateShareToken(),
+        row.id,
+      ]);
+    }
+    const missingPgClientTokens = await client.query<{ id: string }>(
+      `SELECT id FROM invoice_app.clients WHERE portal_token IS NULL OR portal_token = ''`
+    );
+    for (const row of missingPgClientTokens.rows) {
+      await client.query(`UPDATE invoice_app.clients SET portal_token = $1 WHERE id = $2`, [
         generateShareToken(),
         row.id,
       ]);
@@ -977,9 +1009,11 @@ async function bootstrapPostgresSchema(pool: pg.Pool): Promise<void> {
           ALTER TABLE IF EXISTS public.invoice_line_items ADD COLUMN IF NOT EXISTS item_id TEXT NULL;
           ALTER TABLE IF EXISTS public.invoices ADD COLUMN IF NOT EXISTS share_token TEXT NOT NULL DEFAULT '';
           ALTER TABLE IF EXISTS public.invoices ADD COLUMN IF NOT EXISTS paid_amount NUMERIC NOT NULL DEFAULT 0;
+          ALTER TABLE IF EXISTS public.clients ADD COLUMN IF NOT EXISTS portal_token TEXT NOT NULL DEFAULT '';
           ALTER TABLE IF EXISTS public.invoices DROP CONSTRAINT IF EXISTS invoices_status_check;
           ALTER TABLE IF EXISTS public.invoices ADD CONSTRAINT invoices_status_check CHECK (status IN ('paid', 'partial', 'unpaid', 'draft'));
           CREATE INDEX IF NOT EXISTS idx_public_invoices_share_token ON public.invoices(share_token);
+          CREATE INDEX IF NOT EXISTS idx_public_clients_portal_token ON public.clients(portal_token);
 
           CREATE TABLE IF NOT EXISTS public.invoice_payments (
             id TEXT PRIMARY KEY,
@@ -1138,6 +1172,15 @@ async function bootstrapPostgresSchema(pool: pg.Pool): Promise<void> {
         );
         for (const row of missingPubTokens.rows) {
           await client.query(`UPDATE public.invoices SET share_token = $1 WHERE id = $2`, [
+            generateShareToken(),
+            row.id,
+          ]);
+        }
+        const missingPubClientTokens = await client.query<{ id: string }>(
+          `SELECT id FROM public.clients WHERE portal_token IS NULL OR portal_token = ''`
+        );
+        for (const row of missingPubClientTokens.rows) {
+          await client.query(`UPDATE public.clients SET portal_token = $1 WHERE id = $2`, [
             generateShareToken(),
             row.id,
           ]);
@@ -1654,6 +1697,23 @@ export async function findSupabasePgClientPortalMatches(
     });
   } catch {
     return [];
+  }
+}
+
+export async function findSupabasePgClientByPortalToken(
+  portalToken: string
+): Promise<{ ownerId: string; clientId: string } | null> {
+  if (!portalToken || activeDriver !== 'postgres' || !pgPool || !publicTablesReady) return null;
+  try {
+    const res = await pgPool.query(
+      `SELECT id, user_id FROM public.clients WHERE portal_token = $1 LIMIT 1`,
+      [portalToken]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return { ownerId: String(row.user_id || ''), clientId: String(row.id || '') };
+  } catch {
+    return null;
   }
 }
 

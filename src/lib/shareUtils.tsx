@@ -63,12 +63,23 @@ export function buildPublicInvoiceUrl(shareToken?: string | null): string {
 }
 
 /**
- * Builds an absolute URL for the passwordless Client Portal (/client).
+ * Builds an absolute URL for the Client Portal (/client).
  */
 export function buildClientPortalUrl(): string {
   const origin =
     typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
   return `${origin}/client`;
+}
+
+/**
+ * Builds an absolute direct, passwordless Client Portal URL (/client/:portalToken).
+ */
+export function buildDirectClientPortalUrl(portalToken?: string | null): string {
+  const token = (portalToken || '').trim();
+  if (!token) return '';
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+  return `${origin}/client/${encodeURIComponent(token)}`;
 }
 
 /**
@@ -173,11 +184,18 @@ export function renderBulkPaymentReceiptWhatsAppMessage(params: {
   totalReceived: number;
   previousTotalDue: number;
   remainingTotalDue: number;
+  isCombined?: boolean;
   allocations: Array<{
     invoiceNumber: string;
     allocated: number;
     remainingAfter: number;
   }>;
+  otherDueInvoices?: Array<{
+    invoiceNumber: string;
+    balanceDue: number;
+  }>;
+  directPortalUrl?: string;
+  publicInvoiceUrl?: string;
   businessName?: string;
   clientName?: string;
   lang: 'en' | 'bn';
@@ -187,6 +205,9 @@ export function renderBulkPaymentReceiptWhatsAppMessage(params: {
   const received = formatMoney(params.totalReceived, params.currency);
   const prevDue = formatMoney(params.previousTotalDue, params.currency);
   const nextDue = formatMoney(params.remainingTotalDue, params.currency);
+  const isCombined = params.isCombined ?? params.allocations.length > 1;
+  const otherDues = (params.otherDueInvoices || []).filter((item) => item.balanceDue > 0);
+  const viewLink = (params.directPortalUrl || params.publicInvoiceUrl || '').trim();
 
   if (params.lang === 'bn') {
     const allocLines = params.allocations.map((a) => {
@@ -195,17 +216,24 @@ export function renderBulkPaymentReceiptWhatsAppMessage(params: {
         a.remainingAfter <= 0
           ? 'পরিশোধিত'
           : `বাকি ${formatMoney(a.remainingAfter, params.currency)}`;
-      return `• #${a.invoiceNumber}: ${paidStr} (${dueStr})`;
+      return `• #${a.invoiceNumber}: -${paidStr} (${dueStr})`;
     });
+    const otherDueLines = otherDues.map(
+      (item) => `• #${item.invoiceNumber}: বাকি ${formatMoney(item.balanceDue, params.currency)}`
+    );
     const lines = [
       `আসসালামু আলাইকুম ${client},`,
-      `${business}-এ আপনার সম্মিলিত পেমেন্ট রসিদ (${params.receiptNumber}) নিশ্চিত হয়েছে।`,
-      `মোট জমা হয়েছে: ${received} (${params.methodLabel})`,
+      isCombined
+        ? `${business}-এ আপনার সম্মিলিত পেমেন্ট রসিদ (${params.receiptNumber}) নিশ্চিত হয়েছে।`
+        : `${business}-এ আপনার পেমেন্ট রসিদ (${params.receiptNumber}) নিশ্চিত হয়েছে।`,
+      `জমা হয়েছে: ${received} (${params.methodLabel})`,
       `তারিখ: ${formatDisplayDate(params.paymentDate)}`,
       params.reference ? `রেফারেন্স: ${params.reference}` : '',
-      `বণ্টনের বিবরণ (পুরনো বিল থেকে আগে):`,
+      isCombined ? `যে ইনভয়েসগুলো থেকে কাটা হয়েছে (পুরনো আগে):` : `যে ইনভয়েস থেকে কাটা হয়েছে:`,
       ...allocLines,
+      ...(otherDueLines.length > 0 ? [`অন্যান্য বকেয়া ইনভয়েস:`, ...otherDueLines] : []),
       `পূর্বের মোট বকেয়া: ${prevDue} | বর্তমান মোট বকেয়া: ${nextDue}`,
+      viewLink ? `সব হিসাব দেখুন: ${viewLink}` : '',
     ].filter(Boolean);
     return lines.join('\n');
   }
@@ -216,17 +244,24 @@ export function renderBulkPaymentReceiptWhatsAppMessage(params: {
       a.remainingAfter <= 0
         ? 'Paid'
         : `Due ${formatMoney(a.remainingAfter, params.currency)}`;
-    return `• #${a.invoiceNumber}: ${paidStr} (${dueStr})`;
+    return `• #${a.invoiceNumber}: -${paidStr} (${dueStr})`;
   });
+  const otherDueLines = otherDues.map(
+    (item) => `• #${item.invoiceNumber}: Due ${formatMoney(item.balanceDue, params.currency)}`
+  );
   const lines = [
     `Hello ${client},`,
-    `Combined payment receipt (${params.receiptNumber}) confirmed by ${business}.`,
-    `Total Received: ${received} (${params.methodLabel})`,
+    isCombined
+      ? `Combined payment receipt (${params.receiptNumber}) confirmed by ${business}.`
+      : `Payment receipt (${params.receiptNumber}) confirmed by ${business}.`,
+    `Amount Received: ${received} (${params.methodLabel})`,
     `Date: ${formatDisplayDate(params.paymentDate)}`,
     params.reference ? `Ref: ${params.reference}` : '',
-    `Invoice Breakdown (Oldest First):`,
+    isCombined ? `Deducted From (Oldest First):` : `Deducted From:`,
     ...allocLines,
+    ...(otherDueLines.length > 0 ? [`Other Due Invoices:`, ...otherDueLines] : []),
     `Previous Total Due: ${prevDue} | Remaining Total Due: ${nextDue}`,
+    viewLink ? `View all invoices & dues: ${viewLink}` : '',
   ].filter(Boolean);
   return lines.join('\n');
 }

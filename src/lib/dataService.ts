@@ -730,6 +730,14 @@ export class ApiClient {
     return res.client;
   }
 
+  async resetClientPortalToken(id: string): Promise<ClientRecord> {
+    const res = await this.request<{ client: ClientRecord }>(
+      `/api/clients/${encodeURIComponent(id)}/reset-portal-link`,
+      { method: 'POST' }
+    );
+    return res.client;
+  }
+
   async deleteClient(id: string) {
     await this.request(`/api/clients/${id}`, { method: 'DELETE' });
   }
@@ -934,6 +942,31 @@ export class ApiClient {
       throw new Error(data?.error || 'Client portal session expired.');
     }
     return data as ClientPortalStatementPayload;
+  }
+
+  async openDirectClientPortal(
+    portalToken: string
+  ): Promise<{ token: string; statement: ClientPortalStatementPayload }> {
+    const res = await fetch(
+      `/api/public/client-portal/direct/${encodeURIComponent(portalToken)}`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+        },
+      }
+    );
+    const text = await res.text();
+    let data: any = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = {};
+    }
+    if (!res.ok) {
+      throw new Error(data?.error || 'This direct portal link is invalid or has been reset.');
+    }
+    return data as { token: string; statement: ClientPortalStatementPayload };
   }
 
   async updateInvoiceStatus(id: string, status: InvoiceStatus) {
@@ -1544,6 +1577,7 @@ export class SupabaseClient {
       phoneNumber: v.phone_number || '',
       email: v.email || '',
       notes: v.notes || '',
+      portalToken: v.portal_token || '',
       createdAt: v.created_at || new Date().toISOString(),
       updatedAt: v.updated_at || v.created_at || new Date().toISOString(),
     }));
@@ -1721,19 +1755,52 @@ export class SupabaseClient {
       updated_at: nowIso,
     };
 
+    const newPortalToken = id ? undefined : generateClientShareToken();
     const { error } = id
       ? await supabase.from('clients').update(dbPayload).eq('id', docId)
       : await supabase.from('clients').insert({
           id: docId,
           user_id: uid,
           ...dbPayload,
+          portal_token: newPortalToken,
           created_at: nowIso,
         });
 
     if (error) {
       handleSupabaseError(error, id ? OperationType.UPDATE : OperationType.CREATE, `clients/${docId}`);
     }
-    return { id: docId, ...clean, createdAt: nowIso, updatedAt: nowIso };
+    return {
+      id: docId,
+      ...clean,
+      ...(newPortalToken ? { portalToken: newPortalToken } : {}),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  }
+
+  async resetClientPortalToken(id: string): Promise<ClientRecord> {
+    const uid = this.targetOwnerId;
+    const nowIso = new Date().toISOString();
+    const nextToken = generateClientShareToken();
+    const { data, error } = await supabase
+      .from('clients')
+      .update({ portal_token: nextToken, updated_at: nowIso })
+      .eq('id', id)
+      .eq('user_id', uid)
+      .select('*')
+      .single();
+    if (error) handleSupabaseError(error, OperationType.UPDATE, `clients/${id}`);
+    return {
+      id: data.id,
+      name: data.name,
+      address: data.address || '',
+      phoneNumber: data.phone_number || '',
+      email: data.email || '',
+      notes: data.notes || '',
+      portalToken: data.portal_token || nextToken,
+      createdAt: data.created_at || nowIso,
+      updatedAt: data.updated_at || nowIso,
+    };
   }
 
   async deleteClient(id: string) {
@@ -4241,6 +4308,10 @@ export class SupabaseClient {
         phone_number: clampString(c.phoneNumber, 40),
         email: clampString(c.email, 160),
         notes: clampString(c.notes, 600),
+        portal_token: clampString(
+          c.portalToken || existing?.portalToken || generateClientShareToken(),
+          64
+        ),
         updated_at: nowIso,
       };
       if (!row.name) continue;

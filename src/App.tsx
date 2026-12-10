@@ -94,6 +94,7 @@ import {
   useOnlineStatus,
 } from './components/PWAComponents';
 import {
+  buildDirectClientPortalUrl,
   buildPublicInvoiceUrl,
   copyTextToClipboard,
   generateClientShareToken,
@@ -502,6 +503,50 @@ function InvoiceWorkspace({
     },
     [showToast, t]
   );
+
+  const handleResetClientPortalLink = async (
+    client: ClientRecord
+  ): Promise<ClientRecord | null> => {
+    if (!user) return null;
+    try {
+      const updated =
+        user.authMode === 'mobile'
+          ? await apiClient.resetClientPortalToken(client.id)
+          : await supabaseClient.resetClientPortalToken(client.id);
+      const nextClients = clients.map((c) => (c.id === client.id ? updated : c));
+      setClients(nextClients);
+      persistWorkspaceCache(user, { clients: nextClients });
+      void triggerBackgroundSync(user);
+      const url = buildDirectClientPortalUrl(updated.portalToken);
+      if (url) {
+        await copyTextToClipboard(url);
+      }
+      showToast(t('clients.directLinkResetSuccess'));
+      return updated;
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to reset direct portal link.', 'error');
+      return null;
+    }
+  };
+
+  const handleCopyClientDirectPortalLink = async (client: ClientRecord) => {
+    if (client.portalToken) {
+      const url = buildDirectClientPortalUrl(client.portalToken);
+      if (url) {
+        await copyTextToClipboard(url);
+        showToast(t('clients.directLinkCopied', { name: client.name }));
+        return;
+      }
+    }
+    // Auto-generate and persist a portal token if this older client doesn't have one yet
+    const updated = await handleResetClientPortalLink(client);
+    if (updated?.portalToken) {
+      const url = buildDirectClientPortalUrl(updated.portalToken);
+      if (url) {
+        await copyTextToClipboard(url);
+      }
+    }
+  };
 
   useEffect(() => {
     if (!toast) return;
@@ -3939,6 +3984,7 @@ function InvoiceWorkspace({
             }}
             onView={(client) => setStatementClientId(client.id)}
             onCollectBulkPayment={(cid) => setCollectingBulkClientId(cid)}
+            onCopyDirectPortalLink={handleCopyClientDirectPortalLink}
             onEdit={(client) => {
               setEditingClient(client);
               setClientModalOpen(true);
@@ -4332,6 +4378,8 @@ function InvoiceWorkspace({
               onViewInvoice={(inv) => setViewingInvoiceId(inv.id)}
               onCollectPayment={(inv) => setCollectingInvoiceId(inv.id)}
               onCollectBulkPayment={(cid) => setCollectingBulkClientId(cid)}
+              onCopyDirectPortalLink={handleCopyClientDirectPortalLink}
+              onResetDirectPortalLink={canManage ? handleResetClientPortalLink : undefined}
               onViewReceipt={(inv, payment) =>
                 setViewingReceipt({ invoiceId: inv.id, payment, fallbackInvoice: inv })
               }
@@ -4421,6 +4469,12 @@ function getPublicShareTokenFromPath(): string | null {
   return match ? match[1] : null;
 }
 
+function getDirectClientPortalTokenFromPath(): string | null {
+  if (typeof window === 'undefined') return null;
+  const match = window.location.pathname.match(/^\/client\/([a-zA-Z0-9_-]{12,64})\/?$/i);
+  return match ? match[1] : null;
+}
+
 function isClientPortalPath(): boolean {
   if (typeof window === 'undefined') return false;
   return /^\/client\/?$/i.test(window.location.pathname);
@@ -4428,6 +4482,9 @@ function isClientPortalPath(): boolean {
 
 export default function App() {
   const publicShareToken = getPublicShareTokenFromPath();
+  const [directClientPortalToken, setDirectClientPortalToken] = useState<string | null>(() =>
+    getDirectClientPortalTokenFromPath()
+  );
   const [clientPortalRoute, setClientPortalRoute] = useState<boolean>(() => isClientPortalPath());
   // Client portal session token stays strictly in React memory (never persisted to browser storage)
   const [clientPortalSession, setClientPortalSession] = useState<{
@@ -4438,6 +4495,7 @@ export default function App() {
   useEffect(() => {
     const handlePopState = () => {
       setClientPortalRoute(isClientPortalPath());
+      setDirectClientPortalToken(getDirectClientPortalTokenFromPath());
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
@@ -4456,17 +4514,19 @@ export default function App() {
           <Suspense fallback={fallbackSpinner}>
             <PublicInvoicePage shareToken={publicShareToken} />
           </Suspense>
-        ) : clientPortalRoute || clientPortalSession ? (
+        ) : directClientPortalToken || clientPortalRoute || clientPortalSession ? (
           <Suspense fallback={fallbackSpinner}>
             <ClientPortalView
               initialSession={clientPortalSession}
-              standalone={clientPortalRoute}
+              directPortalToken={directClientPortalToken}
+              standalone={Boolean(clientPortalRoute || directClientPortalToken)}
               onSessionChange={(next) => {
                 setClientPortalSession(next);
               }}
               onBackToStaffLogin={() => {
                 setClientPortalSession(null);
-                if (isClientPortalPath()) {
+                setDirectClientPortalToken(null);
+                if (isClientPortalPath() || getDirectClientPortalTokenFromPath()) {
                   window.history.pushState(null, '', '/');
                   setClientPortalRoute(false);
                 }

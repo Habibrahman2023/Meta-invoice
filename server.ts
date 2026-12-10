@@ -10,6 +10,7 @@ import {
   db,
   type DbClient,
   findPublicSupabaseInvoiceByToken,
+  findSupabasePgClientByPortalToken,
   findSupabasePgClientPortalMatches,
   generateId,
   generateShareToken,
@@ -527,6 +528,7 @@ function mapClientRow(row: any) {
     phoneNumber: row.phone_number,
     email: row.email,
     notes: row.notes,
+    portalToken: row.portal_token || '',
     createdAt: toIsoTimestamp(row.created_at),
     updatedAt: toIsoTimestamp(row.updated_at || row.created_at),
   };
@@ -1997,28 +1999,37 @@ async function startServer() {
         const incCreated = toIsoTimestamp(c?.createdAt);
         if (isTombstoned('client', id, incUpdated)) continue;
 
-        const existing = (await tx.get('SELECT id, updated_at, created_at FROM clients WHERE id = ? AND user_id = ?', id, ownerId)) as any;
+        const existing = (await tx.get('SELECT id, updated_at, created_at, portal_token FROM clients WHERE id = ? AND user_id = ?', id, ownerId)) as any;
+        const incomingPortalToken = cleanStr(c?.portalToken, 64);
+        const safeIncomingToken =
+          incomingPortalToken && /^[a-zA-Z0-9_-]{12,64}$/.test(incomingPortalToken)
+            ? incomingPortalToken
+            : '';
 
         if (!existing) {
-          await tx.run(`INSERT INTO clients (id, user_id, name, address, phone_number, email, notes, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, id,
+          const portalToken = safeIncomingToken || generateShareToken();
+          await tx.run(`INSERT INTO clients (id, user_id, name, address, phone_number, email, notes, portal_token, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, id,
               ownerId,
               name,
               cleanStr(c?.address, 400),
               cleanStr(c?.phoneNumber, 40),
               cleanStr(c?.email, 160),
               cleanStr(c?.notes, 600),
+              portalToken,
               incCreated,
               incUpdated);
           pushedToServer += 1;
         } else if (parseTimestampMs(incUpdated) > parseTimestampMs(existing.updated_at || existing.created_at)) {
+          const nextToken = safeIncomingToken || existing.portal_token || generateShareToken();
           await tx.run(`UPDATE clients
-               SET name = ?, address = ?, phone_number = ?, email = ?, notes = ?, updated_at = ?
+               SET name = ?, address = ?, phone_number = ?, email = ?, notes = ?, portal_token = ?, updated_at = ?
                WHERE id = ? AND user_id = ?`, name,
               cleanStr(c?.address, 400),
               cleanStr(c?.phoneNumber, 40),
               cleanStr(c?.email, 160),
               cleanStr(c?.notes, 600),
+              nextToken,
               incUpdated,
               id,
               ownerId);
@@ -3123,14 +3134,16 @@ async function startServer() {
     const name = cleanStr(req.body?.name, 140);
     if (!name) return res.status(400).json({ error: 'Client name is required.' });
     const id = generateId('cli');
-    await db.run(`INSERT INTO clients (id, user_id, name, address, phone_number, email, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`, id,
+    const portalToken = generateShareToken();
+    await db.run(`INSERT INTO clients (id, user_id, name, address, phone_number, email, notes, portal_token)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, id,
         req.user!.workspaceOwnerId,
         name,
         cleanStr(req.body?.address, 400),
         cleanStr(req.body?.phoneNumber, 40),
         cleanStr(req.body?.email, 160),
-        cleanStr(req.body?.notes, 600));
+        cleanStr(req.body?.notes, 600),
+        portalToken);
 
     const created = await db.get('SELECT * FROM clients WHERE id = ?', id);
     return res.status(201).json({ client: mapClientRow(created) });
@@ -3157,6 +3170,23 @@ async function startServer() {
 
     await db.run('UPDATE invoices SET client_name = ? WHERE client_id = ? AND user_id = ?', name, id, ownerId);
 
+    const updated = await db.get('SELECT * FROM clients WHERE id = ?', id);
+    return res.json({ client: mapClientRow(updated) });
+  });
+
+  app.post('/api/clients/:id/reset-portal-link', requireAuth, requireManagerOrOwner, async (req: AuthedRequest, res: Response) => {
+    const id = cleanStr(req.params.id, 128);
+    const ownerId = req.user!.workspaceOwnerId;
+    const existing = await db.get('SELECT id FROM clients WHERE id = ? AND user_id = ?', id, ownerId);
+    if (!existing) return res.status(404).json({ error: 'Client not found.' });
+
+    const nextToken = generateShareToken();
+    await db.run(
+      `UPDATE clients SET portal_token = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?`,
+      nextToken,
+      id,
+      ownerId
+    );
     const updated = await db.get('SELECT * FROM clients WHERE id = ?', id);
     return res.json({ client: mapClientRow(updated) });
   });
@@ -5665,6 +5695,82 @@ async function startServer() {
     }
 
     return res.json(statement);
+  });
+
+  app.get('/api/public/client-portal/direct/:token', async (req: Request, res: Response) => {
+    const portalToken = cleanStr(req.params.token, 80);
+    if (!portalToken || !/^[a-zA-Z0-9_-]{12,64}$/.test(portalToken)) {
+      return res.status(404).json({ error: 'Invalid or expired client portal link.' });
+    }
+
+    let source: 'local' | 'supabase_pg' | 'supabase_rest' | null = null;
+    let ownerId = '';
+    let clientId = '';
+
+    // 1. Primary cloud Supabase Postgres lookup
+    const pgMatch = await findSupabasePgClientByPortalToken(portalToken);
+    if (pgMatch && pgMatch.ownerId && pgMatch.clientId) {
+      source = 'supabase_pg';
+      ownerId = pgMatch.ownerId;
+      clientId = pgMatch.clientId;
+    }
+
+    // 2. Supabase Admin REST fallback when direct Postgres pool is unavailable
+    if (!source) {
+      const admin = getSupabaseAdminClient();
+      if (admin) {
+        try {
+          const { data: sbRow } = await admin
+            .from('clients')
+            .select('id, user_id')
+            .eq('portal_token', portalToken)
+            .maybeSingle();
+          if (sbRow?.id && sbRow?.user_id) {
+            source = 'supabase_rest';
+            ownerId = String(sbRow.user_id);
+            clientId = String(sbRow.id);
+          }
+        } catch {
+          // Ignore REST fallback error
+        }
+      }
+    }
+
+    // 3. Local database lookup
+    if (!source) {
+      const localRow = (await db.get(
+        `SELECT id, user_id FROM clients WHERE portal_token = ? LIMIT 1`,
+        portalToken
+      )) as { id: string; user_id: string } | undefined;
+      if (localRow?.id && localRow?.user_id) {
+        source = 'local';
+        ownerId = String(localRow.user_id);
+        clientId = String(localRow.id);
+      }
+    }
+
+    if (!source || !ownerId || !clientId) {
+      return res.status(404).json({
+        error: 'This direct portal link is invalid or has been reset by the business.',
+      });
+    }
+
+    const statement = await buildClientPortalStatementResponse(source, ownerId, clientId);
+    if (!statement) {
+      return res.status(404).json({ error: 'Client account not found.' });
+    }
+
+    const sessionToken = signClientPortalToken(
+      {
+        kind: 'session',
+        source,
+        ownerId,
+        clientId,
+      },
+      12 * 60 * 60 * 1000
+    );
+
+    return res.json({ token: sessionToken, statement });
   });
 
   // --- 100 Bengali Demo Data Seed ---

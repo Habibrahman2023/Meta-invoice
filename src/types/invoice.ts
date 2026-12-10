@@ -62,6 +62,7 @@ export interface ClientRecord {
   phoneNumber: string;
   email: string;
   notes: string;
+  portalToken?: string;
   createdAt: string;
   updatedAt?: string;
 }

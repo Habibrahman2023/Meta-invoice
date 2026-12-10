@@ -1,10 +1,13 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
+  Check,
   Download,
   FileText,
+  Link2,
   Printer,
   Receipt,
+  RotateCcw,
   Trash2,
   Wallet,
   X,
@@ -22,7 +25,11 @@ import {
   roundCurrency,
 } from '../types/invoice';
 import { useLanguage } from '../lib/i18n';
-import { buildWhatsAppUrl, WhatsAppIcon } from '../lib/shareUtils';
+import {
+  buildDirectClientPortalUrl,
+  buildWhatsAppUrl,
+  WhatsAppIcon,
+} from '../lib/shareUtils';
 import { downloadInvoicePdf } from './InvoiceTemplates';
 import { getPaymentMethodLabel } from './PaymentModals';
 
@@ -36,6 +43,8 @@ interface ClientStatementModalProps {
   onViewInvoice: (invoice: InvoiceRecord) => void;
   onCollectPayment: (invoice: InvoiceRecord) => void;
   onCollectBulkPayment?: (clientId: string) => void;
+  onCopyDirectPortalLink?: (client: ClientRecord) => Promise<void>;
+  onResetDirectPortalLink?: (client: ClientRecord) => Promise<ClientRecord | null>;
   onViewReceipt: (invoice: InvoiceRecord, payment: InvoicePaymentRecord) => void;
   onDeletePayment?: (invoiceId: string, paymentId: string) => Promise<void>;
   onNotify?: (msg: string) => void;
@@ -73,15 +82,20 @@ export function ClientStatementModal({
   onViewInvoice,
   onCollectPayment,
   onCollectBulkPayment,
+  onCopyDirectPortalLink,
+  onResetDirectPortalLink,
   onViewReceipt,
   onDeletePayment,
   onNotify,
 }: ClientStatementModalProps) {
-  const { t } = useLanguage();
+  const { lang, t } = useLanguage();
   const [activeTab, setActiveTab] = useState<'invoices' | 'ledger' | 'statement'>('invoices');
   const [statementOrder, setStatementOrder] = useState<'oldest' | 'newest'>('oldest');
   const [exportingPdf, setExportingPdf] = useState(false);
   const [deletingPaymentId, setDeletingPaymentId] = useState<string | null>(null);
+  const [directLinkCopied, setDirectLinkCopied] = useState(false);
+  const [confirmingResetLink, setConfirmingResetLink] = useState(false);
+  const [resettingLink, setResettingLink] = useState(false);
   const printableStatementRef = useRef<HTMLDivElement>(null);
 
   const clientInvoices = useMemo(() => {
@@ -219,7 +233,49 @@ export function ClientStatementModal({
 
   const businessProfile =
     profiles.find((p) => p.id === clientInvoices[0]?.profileId) || profiles[0];
-  const waUrl = client.phoneNumber ? buildWhatsAppUrl(client.phoneNumber) : '';
+  const directPortalUrl = buildDirectClientPortalUrl(client.portalToken);
+  const waPrefill = (() => {
+    const biz = businessProfile?.name || '';
+    if (lang === 'bn') {
+      const parts = [
+        `আসসালামু আলাইকুম ${client.name},`,
+        totals.due > 0
+          ? `${biz ? `${biz}-এ ` : ''}আপনার বর্তমান মোট বকেয়া ${formatMoney(totals.due, primaryCurrency)}।`
+          : `${biz ? `${biz}-এ ` : ''}আপনার হিসাব স্টেটমেন্ট আপডেট করা হয়েছে।`,
+        directPortalUrl ? `লগইন ছাড়াই সরাসরি আপনার সম্পূর্ণ হিসাব দেখুন: ${directPortalUrl}` : '',
+      ].filter(Boolean);
+      return parts.join('\n');
+    }
+    const parts = [
+      `Hello ${client.name},`,
+      totals.due > 0
+        ? `Your current statement balance${biz ? ` with ${biz}` : ''} is ${formatMoney(totals.due, primaryCurrency)}.`
+        : `Here is your updated account statement${biz ? ` from ${biz}` : ''}.`,
+      directPortalUrl ? `View your full statement directly (no login required): ${directPortalUrl}` : '',
+    ].filter(Boolean);
+    return parts.join('\n');
+  })();
+  const waUrl = client.phoneNumber ? buildWhatsAppUrl(client.phoneNumber, waPrefill) : '';
+
+  const handleCopyDirectLink = async () => {
+    if (!onCopyDirectPortalLink) return;
+    await onCopyDirectPortalLink(client);
+    setDirectLinkCopied(true);
+    window.setTimeout(() => setDirectLinkCopied(false), 2200);
+  };
+
+  const handleConfirmResetLink = async () => {
+    if (!onResetDirectPortalLink || resettingLink) return;
+    setResettingLink(true);
+    try {
+      await onResetDirectPortalLink(client);
+      setConfirmingResetLink(false);
+      setDirectLinkCopied(true);
+      window.setTimeout(() => setDirectLinkCopied(false), 2200);
+    } finally {
+      setResettingLink(false);
+    }
+  };
 
   const handlePrintPdf = async () => {
     if (!printableStatementRef.current) return;
@@ -307,6 +363,36 @@ export function ClientStatementModal({
                   {t('payments.collectBulkBtn')}
                 </button>
               )}
+              {onCopyDirectPortalLink && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDirectLink()}
+                  title={t('clients.directLinkTitle', { name: client.name })}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                    directLinkCopied
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : 'bg-blue-50 hover:bg-blue-100 text-[#1677FF]'
+                  }`}
+                >
+                  {directLinkCopied ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Link2 className="w-3.5 h-3.5" />
+                  )}
+                  {t('clients.directLinkBtn')}
+                </button>
+              )}
+              {canManage && onResetDirectPortalLink && (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingResetLink((prev) => !prev)}
+                  title={t('clients.resetDirectLinkBtn')}
+                  className="inline-flex items-center gap-1 px-3 py-2 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">{t('clients.resetDirectLinkBtn')}</span>
+                </button>
+              )}
               {waUrl && (
                 <a
                   href={waUrl}
@@ -345,6 +431,31 @@ export function ClientStatementModal({
               </button>
             </div>
           </div>
+
+          {confirmingResetLink && (
+            <div className="px-5 sm:px-6 py-3 bg-amber-50 border-b border-amber-200/80 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs font-medium text-amber-900">
+                {t('clients.resetDirectLinkConfirm', { name: client.name })}
+              </p>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setConfirmingResetLink(false)}
+                  className="px-3 py-1.5 rounded-full bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="button"
+                  disabled={resettingLink}
+                  onClick={() => void handleConfirmResetLink()}
+                  className="px-3.5 py-1.5 rounded-full bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+                >
+                  {t('clients.resetDirectLinkBtn')}
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Summary Strip + Tabs */}
           <div className="px-5 sm:px-6 pt-4 pb-3 border-b border-slate-100 space-y-4">

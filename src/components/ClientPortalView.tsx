@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -41,6 +41,7 @@ interface ClientPortalSession {
 
 interface ClientPortalViewProps {
   initialSession?: ClientPortalSession | null;
+  directPortalToken?: string | null;
   standalone?: boolean;
   onSessionChange?: (next: ClientPortalSession | null) => void;
   onBackToStaffLogin?: () => void;
@@ -70,12 +71,16 @@ interface BankLedgerEntry {
 
 export function ClientPortalView({
   initialSession = null,
+  directPortalToken = null,
   standalone = false,
   onSessionChange,
   onBackToStaffLogin,
 }: ClientPortalViewProps) {
   const { lang, t } = useLanguage();
   const [session, setSession] = useState<ClientPortalSession | null>(initialSession);
+  const [directLoading, setDirectLoading] = useState<boolean>(Boolean(directPortalToken && !initialSession));
+  const [directError, setDirectError] = useState('');
+  const [dismissedDirectError, setDismissedDirectError] = useState(false);
   const [phone, setPhone] = useState('');
   const [matches, setMatches] = useState<ClientPortalBusinessMatch[]>([]);
   const [lookupAttempted, setLookupAttempted] = useState(false);
@@ -109,6 +114,34 @@ export function ClientPortalView({
     setSession(next);
     onSessionChange?.(next);
   };
+
+  useEffect(() => {
+    if (!directPortalToken) return;
+    let cancelled = false;
+    setDirectLoading(true);
+    setDirectError('');
+    setDismissedDirectError(false);
+
+    new ApiClient(null)
+      .openDirectClientPortal(directPortalToken)
+      .then((res) => {
+        if (cancelled) return;
+        setActiveTab('invoices');
+        updateSession({ token: res.token, statement: res.statement });
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setDirectError(err?.message || t('clientPortal.directInvalidDesc'));
+        updateSession(null);
+      })
+      .finally(() => {
+        if (!cancelled) setDirectLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [directPortalToken]);
 
   const handleLookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -153,11 +186,16 @@ export function ClientPortalView({
   };
 
   const handleRefreshStatement = async () => {
-    if (!session?.token || refreshing) return;
+    if (refreshing) return;
     setRefreshing(true);
     try {
-      const fresh = await new ApiClient(null).getClientPortalStatement(session.token);
-      updateSession({ token: session.token, statement: fresh });
+      if (directPortalToken) {
+        const res = await new ApiClient(null).openDirectClientPortal(directPortalToken);
+        updateSession({ token: res.token, statement: res.statement });
+      } else if (session?.token) {
+        const fresh = await new ApiClient(null).getClientPortalStatement(session.token);
+        updateSession({ token: session.token, statement: fresh });
+      }
     } catch (err: any) {
       setAuthError(err?.message || 'Session expired. Please search again.');
       updateSession(null);
@@ -322,6 +360,52 @@ export function ClientPortalView({
   const displayedBankEntries = useMemo(() => {
     return statementOrder === 'newest' ? bankLedgerEntries.slice().reverse() : bankLedgerEntries;
   }, [bankLedgerEntries, statementOrder]);
+
+  // 0) Direct Link Loading or Invalid State
+  if (directPortalToken && !session && directLoading) {
+    return (
+      <div className="min-h-screen bg-[#F4F5F7] flex items-center justify-center p-4">
+        <div className="bg-white rounded-[28px] shadow-xl border border-slate-200/80 px-8 py-10 text-center space-y-4 max-w-sm w-full">
+          <div className="w-10 h-10 rounded-full border-2 border-[#1677FF] border-t-transparent animate-spin mx-auto" />
+          <p className="text-sm font-semibold text-slate-700">
+            {t('clientPortal.directLoading')}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (directPortalToken && !session && directError && !dismissedDirectError) {
+    return (
+      <div className="min-h-screen bg-[#070709] flex items-center justify-center p-4 sm:p-8">
+        <div className="w-full max-w-md bg-white rounded-[28px] shadow-2xl border border-slate-200/80 p-6 sm:p-8 space-y-5 text-center">
+          <div className="w-12 h-12 rounded-2xl bg-red-50 text-red-600 flex items-center justify-center mx-auto">
+            <AlertCircle className="w-6 h-6" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-lg font-bold text-slate-900">
+              {t('clientPortal.directInvalidTitle')}
+            </h1>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              {t('clientPortal.directInvalidDesc')}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setDismissedDirectError(true);
+              if (typeof window !== 'undefined') {
+                window.history.replaceState(null, '', '/client');
+              }
+            }}
+            className="w-full py-3 px-5 rounded-full bg-[#1677FF] hover:bg-[#0E63E0] text-white text-sm font-semibold transition-colors cursor-pointer"
+          >
+            {t('clientPortal.usePhoneInstead')}
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   // 1) Passwordless Client Login View (shown on /client or after signing out)
   if (!session || !statement || !client) {
@@ -599,14 +683,16 @@ export function ClientPortalView({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>{t('clientPortal.signOut')}</span>
-            </button>
+            {!directPortalToken && (
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-red-50 hover:bg-red-100 text-red-700 text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{t('clientPortal.signOut')}</span>
+              </button>
+            )}
           </div>
         </div>
       </header>

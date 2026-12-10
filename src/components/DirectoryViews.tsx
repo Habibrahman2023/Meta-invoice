@@ -73,6 +73,7 @@ export const ClientsView = React.memo(function ClientsView({
   onAdd,
   onView,
   onCollectBulkPayment,
+  onCopyDirectPortalLink,
   onEdit,
   onDelete,
   onNotify,
@@ -84,6 +85,7 @@ export const ClientsView = React.memo(function ClientsView({
   onAdd: () => void;
   onView: (client: ClientRecord) => void;
   onCollectBulkPayment?: (clientId: string) => void;
+  onCopyDirectPortalLink?: (client: ClientRecord) => Promise<void>;
   onEdit: (client: ClientRecord) => void;
   onDelete: (client: ClientRecord) => void;
   onNotify?: (msg: string) => void;
@@ -94,6 +96,7 @@ export const ClientsView = React.memo(function ClientsView({
   const [pageSize, setPageSize] = useState<number>(10);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [portalLinkCopied, setPortalLinkCopied] = useState(false);
+  const [copiedDirectClientId, setCopiedDirectClientId] = useState<string | null>(null);
 
   const handleCopyPortalLink = async () => {
     const ok = await copyTextToClipboard(buildClientPortalUrl());
@@ -102,6 +105,15 @@ export const ClientsView = React.memo(function ClientsView({
       onNotify?.(t('clients.portalLinkCopied'));
       window.setTimeout(() => setPortalLinkCopied(false), 2000);
     }
+  };
+
+  const handleCopyClientDirectLink = async (client: ClientRecord) => {
+    if (!onCopyDirectPortalLink) return;
+    await onCopyDirectPortalLink(client);
+    setCopiedDirectClientId(client.id);
+    window.setTimeout(() => {
+      setCopiedDirectClientId((prev) => (prev === client.id ? null : prev));
+    }, 2200);
   };
 
   const clientStatsById = useMemo(() => {
@@ -325,6 +337,26 @@ export const ClientsView = React.memo(function ClientsView({
                               </button>
                             );
                           })()}
+                          {onCopyDirectPortalLink && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyClientDirectLink(client)}
+                              title={t('clients.directLinkTitle', { name: client.name })}
+                              aria-label={t('clients.directLinkTitle', { name: client.name })}
+                              className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                                copiedDirectClientId === client.id
+                                  ? 'bg-emerald-100 text-emerald-700'
+                                  : 'bg-blue-50 hover:bg-blue-100 text-[#1677FF]'
+                              }`}
+                            >
+                              {copiedDirectClientId === client.id ? (
+                                <Check className="w-3.5 h-3.5" />
+                              ) : (
+                                <Link2 className="w-3.5 h-3.5" />
+                              )}
+                              <span>{t('clients.directLinkBtn')}</span>
+                            </button>
+                          )}
                           {stat && stat.due > 0 && onCollectBulkPayment && (
                             <button
                               type="button"
