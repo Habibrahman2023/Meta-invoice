@@ -164,6 +164,73 @@ export function renderPaymentReceiptWhatsAppMessage(params: {
   return lines.join('\n');
 }
 
+export function renderBulkPaymentReceiptWhatsAppMessage(params: {
+  receiptNumber: string;
+  paymentDate: string;
+  methodLabel: string;
+  reference?: string;
+  currency: InvoiceRecord['currency'];
+  totalReceived: number;
+  previousTotalDue: number;
+  remainingTotalDue: number;
+  allocations: Array<{
+    invoiceNumber: string;
+    allocated: number;
+    remainingAfter: number;
+  }>;
+  businessName?: string;
+  clientName?: string;
+  lang: 'en' | 'bn';
+}): string {
+  const business = params.businessName || 'Our Business';
+  const client = params.clientName || (params.lang === 'bn' ? 'গ্রাহক' : 'Customer');
+  const received = formatMoney(params.totalReceived, params.currency);
+  const prevDue = formatMoney(params.previousTotalDue, params.currency);
+  const nextDue = formatMoney(params.remainingTotalDue, params.currency);
+
+  if (params.lang === 'bn') {
+    const allocLines = params.allocations.map((a) => {
+      const paidStr = formatMoney(a.allocated, params.currency);
+      const dueStr =
+        a.remainingAfter <= 0
+          ? 'পরিশোধিত'
+          : `বাকি ${formatMoney(a.remainingAfter, params.currency)}`;
+      return `• #${a.invoiceNumber}: ${paidStr} (${dueStr})`;
+    });
+    const lines = [
+      `আসসালামু আলাইকুম ${client},`,
+      `${business}-এ আপনার সম্মিলিত পেমেন্ট রসিদ (${params.receiptNumber}) নিশ্চিত হয়েছে।`,
+      `মোট জমা হয়েছে: ${received} (${params.methodLabel})`,
+      `তারিখ: ${formatDisplayDate(params.paymentDate)}`,
+      params.reference ? `রেফারেন্স: ${params.reference}` : '',
+      `বণ্টনের বিবরণ (পুরনো বিল থেকে আগে):`,
+      ...allocLines,
+      `পূর্বের মোট বকেয়া: ${prevDue} | বর্তমান মোট বকেয়া: ${nextDue}`,
+    ].filter(Boolean);
+    return lines.join('\n');
+  }
+
+  const allocLines = params.allocations.map((a) => {
+    const paidStr = formatMoney(a.allocated, params.currency);
+    const dueStr =
+      a.remainingAfter <= 0
+        ? 'Paid'
+        : `Due ${formatMoney(a.remainingAfter, params.currency)}`;
+    return `• #${a.invoiceNumber}: ${paidStr} (${dueStr})`;
+  });
+  const lines = [
+    `Hello ${client},`,
+    `Combined payment receipt (${params.receiptNumber}) confirmed by ${business}.`,
+    `Total Received: ${received} (${params.methodLabel})`,
+    `Date: ${formatDisplayDate(params.paymentDate)}`,
+    params.reference ? `Ref: ${params.reference}` : '',
+    `Invoice Breakdown (Oldest First):`,
+    ...allocLines,
+    `Previous Total Due: ${prevDue} | Remaining Total Due: ${nextDue}`,
+  ].filter(Boolean);
+  return lines.join('\n');
+}
+
 /**
  * Strictly constructs a safe https://wa.me/ URL (never javascript: or data:).
  */

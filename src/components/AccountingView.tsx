@@ -507,6 +507,7 @@ export const AccountingView = React.memo(function AccountingView({
   onDeleteEntry,
   onOpenClientStatement,
   onCollectInvoicePayment,
+  onCollectBulkPayment,
   onViewInvoice,
 }: {
   invoices: InvoiceRecord[];
@@ -519,6 +520,7 @@ export const AccountingView = React.memo(function AccountingView({
   onDeleteEntry: (entry: AccountingEntryRecord) => void;
   onOpenClientStatement: (clientId: string) => void;
   onCollectInvoicePayment: (invoice: InvoiceRecord) => void;
+  onCollectBulkPayment?: (clientId: string) => void;
   onViewInvoice: (invoice: InvoiceRecord) => void;
 }) {
   const { lang, t, stripedRows } = useLanguage();
@@ -1795,10 +1797,14 @@ export const AccountingView = React.memo(function AccountingView({
                             }`}
                           >
                             <div className="inline-flex items-center justify-end gap-2">
-                              {row.openInvoices.length === 1 && (
+                              {row.openInvoices.length > 0 && (
                                 <button
                                   type="button"
-                                  onClick={() => onCollectInvoicePayment(row.openInvoices[0])}
+                                  onClick={() =>
+                                    row.clientId && onCollectBulkPayment
+                                      ? onCollectBulkPayment(row.clientId)
+                                      : onCollectInvoicePayment(row.openInvoices[0])
+                                  }
                                   className="px-3.5 py-1.5 rounded-full bg-[#1677FF] hover:bg-[#0E63E0] text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
                                 >
                                   {t('payments.collectBtn')}

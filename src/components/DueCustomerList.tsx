@@ -6,6 +6,7 @@ import {
   formatMoney,
   InvoiceRecord,
 } from '../types/invoice';
+import { getClientDotClass } from './PrettySelect';
 
 export interface DueCustomerRow {
   key: string;
@@ -24,6 +25,7 @@ interface DueCustomerListProps {
   displayCurrency: CurrencyCode;
   onViewInvoice: (invoice: InvoiceRecord) => void;
   onCollectPayment: (invoice: InvoiceRecord) => void;
+  onCollectBulkPayment?: (clientId: string) => void;
   onOpenClientStatement: (clientId: string) => void;
   onFilterDueInvoices: () => void;
 }
@@ -36,6 +38,7 @@ export const DueCustomerList = React.memo(function DueCustomerList({
   displayCurrency,
   onViewInvoice,
   onCollectPayment,
+  onCollectBulkPayment,
   onOpenClientStatement,
   onFilterDueInvoices,
 }: DueCustomerListProps) {
@@ -121,7 +124,14 @@ export const DueCustomerList = React.memo(function DueCustomerList({
                     }`}
                   >
                     <td className="py-3.5 pl-5 pr-3 max-w-[240px]">
-                      <p className="font-semibold text-slate-900 truncate">{row.clientName}</p>
+                      <p className="flex items-center gap-2 font-semibold text-slate-900 min-w-0">
+                        <span
+                          className={`w-2.5 h-2.5 rounded-full shrink-0 ${getClientDotClass(
+                            row.clientId || row.clientName
+                          )}`}
+                        />
+                        <span className="truncate">{row.clientName}</span>
+                      </p>
                       <p className="text-xs text-slate-500 mt-0.5 truncate">
                         {row.phone ? `${row.phone} · ` : ''}
                         {t('home.dueCustomersInvoiceCount', { count: row.dueInvoices.length })}
@@ -167,7 +177,11 @@ export const DueCustomerList = React.memo(function DueCustomerList({
                         {targetInvoiceForCollect && (
                           <button
                             type="button"
-                            onClick={() => onCollectPayment(targetInvoiceForCollect)}
+                            onClick={() =>
+                              row.clientId && onCollectBulkPayment
+                                ? onCollectBulkPayment(row.clientId)
+                                : onCollectPayment(targetInvoiceForCollect)
+                            }
                             className="px-3.5 py-2 rounded-full bg-[#1677FF] hover:bg-[#0E63E0] text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
                           >
                             {t('payments.collectBtn')}

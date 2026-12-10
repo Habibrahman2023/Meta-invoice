@@ -19,6 +19,7 @@ import {
   renderInvoiceWhatsAppMessage,
   WhatsAppIcon,
 } from '../lib/shareUtils';
+import { getClientDotClass } from './PrettySelect';
 
 interface InvoiceTableProps {
   invoices: InvoiceRecord[];
@@ -268,7 +269,14 @@ export const InvoiceTable = React.memo(function InvoiceTable({
 
               <div className="flex items-center justify-between gap-3 pt-1">
                 <div className="min-w-0">
-                  <p className="text-sm font-semibold text-slate-900 truncate">{inv.clientName}</p>
+                  <p className="inline-flex items-center gap-2 text-sm font-semibold text-slate-900 max-w-full">
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full shrink-0 ${getClientDotClass(
+                        inv.clientId || inv.clientName
+                      )}`}
+                    />
+                    <span className="truncate">{inv.clientName}</span>
+                  </p>
                   <p className="text-xs text-slate-500 truncate">{inv.profileName}</p>
                 </div>
                 <div className="text-right shrink-0">
@@ -511,10 +519,17 @@ export const InvoiceTable = React.memo(function InvoiceTable({
                     {inv.invoiceNumber}
                   </td>
                   <td
-                    className="py-3.5 xl:py-4 px-1.5 xl:px-2 2xl:px-2.5 text-slate-800 max-w-[96px] xl:max-w-[135px] 2xl:max-w-[170px] truncate font-medium"
+                    className="py-3.5 xl:py-4 px-1.5 xl:px-2 2xl:px-2.5 text-slate-800 max-w-[110px] xl:max-w-[150px] 2xl:max-w-[185px] font-medium"
                     title={inv.clientName}
                   >
-                    {inv.clientName}
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full shrink-0 ${getClientDotClass(
+                          inv.clientId || inv.clientName
+                        )}`}
+                      />
+                      <span className="truncate">{inv.clientName}</span>
+                    </div>
                   </td>
                   <td
                     className="py-3.5 xl:py-4 px-1.5 xl:px-2 2xl:px-2.5 text-slate-600 max-w-[84px] xl:max-w-[115px] 2xl:max-w-[145px] truncate"

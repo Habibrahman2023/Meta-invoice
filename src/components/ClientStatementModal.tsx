@@ -35,6 +35,7 @@ interface ClientStatementModalProps {
   onClose: () => void;
   onViewInvoice: (invoice: InvoiceRecord) => void;
   onCollectPayment: (invoice: InvoiceRecord) => void;
+  onCollectBulkPayment?: (clientId: string) => void;
   onViewReceipt: (invoice: InvoiceRecord, payment: InvoicePaymentRecord) => void;
   onDeletePayment?: (invoiceId: string, paymentId: string) => Promise<void>;
   onNotify?: (msg: string) => void;
@@ -71,6 +72,7 @@ export function ClientStatementModal({
   onClose,
   onViewInvoice,
   onCollectPayment,
+  onCollectBulkPayment,
   onViewReceipt,
   onDeletePayment,
   onNotify,
@@ -295,6 +297,16 @@ export function ClientStatementModal({
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
+              {totals.due > 0 && onCollectBulkPayment && (
+                <button
+                  type="button"
+                  onClick={() => onCollectBulkPayment(client.id)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Wallet className="w-3.5 h-3.5" />
+                  {t('payments.collectBulkBtn')}
+                </button>
+              )}
               {waUrl && (
                 <a
                   href={waUrl}

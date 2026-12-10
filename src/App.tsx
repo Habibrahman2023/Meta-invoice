@@ -15,6 +15,8 @@ import { getSupabaseAccessToken, supabase } from './lib/supabase';
 import {
   AccountingEntryInput,
   ApiClient,
+  BulkClientPaymentInput,
+  BulkClientPaymentResult,
   createServerDailySnapshot,
   downloadServerDailySnapshot,
   fetchDriveBackupOverview,
@@ -111,6 +113,9 @@ const InvoiceShareModal = React.lazy(() =>
 );
 const RecordPaymentModal = React.lazy(() =>
   import('./components/PaymentModals').then((m) => ({ default: m.RecordPaymentModal }))
+);
+const BulkPaymentModal = React.lazy(() =>
+  import('./components/PaymentModals').then((m) => ({ default: m.BulkPaymentModal }))
 );
 const PaymentReceiptModal = React.lazy(() =>
   import('./components/PaymentModals').then((m) => ({ default: m.PaymentReceiptModal }))
@@ -449,6 +454,7 @@ function InvoiceWorkspace({
   const [viewingInvoiceId, setViewingInvoiceId] = useState<string | null>(null);
   const [sharingInvoice, setSharingInvoice] = useState<InvoiceRecord | null>(null);
   const [collectingInvoiceId, setCollectingInvoiceId] = useState<string | null>(null);
+  const [collectingBulkClientId, setCollectingBulkClientId] = useState<string | null>(null);
   const [viewingReceipt, setViewingReceipt] = useState<{
     invoiceId: string;
     payment: InvoicePaymentRecord;
@@ -2413,21 +2419,140 @@ function InvoiceWorkspace({
     }
   };
 
+  const handleRecordBulkPayment = async (
+    clientId: string,
+    input: BulkClientPaymentInput
+  ): Promise<BulkClientPaymentResult> => {
+    if (!user) throw new Error('Not signed in');
+    try {
+      const res =
+        user.authMode === 'mobile'
+          ? await apiClient.recordBulkClientPayment(clientId, input)
+          : await supabaseClient.recordBulkClientPayment(clientId, input);
+      const updatedMap = new Map(res.invoices.map((inv) => [inv.id, inv]));
+      const nextInvoices = invoices.map((inv) => updatedMap.get(inv.id) || inv);
+      setInvoices(nextInvoices);
+      persistWorkspaceCache(user, { invoices: nextInvoices });
+      void triggerBackgroundSync(user);
+      showToast(
+        res.invoices.length > 1
+          ? t('payments.bulkRecordedSuccess', { count: res.invoices.length })
+          : t('payments.recordedSuccess')
+      );
+      return res;
+    } catch (err: any) {
+      if (!isOfflineNetworkError(err)) throw err;
+      const openClientInvoices = invoices
+        .filter(
+          (inv) =>
+            inv.clientId === clientId &&
+            inv.status !== 'draft' &&
+            getInvoiceBalanceDue(inv) > 0 &&
+            (!input.currency || inv.currency === input.currency)
+        )
+        .slice()
+        .sort((a, b) => {
+          const byIssue = (a.issueDate || '').localeCompare(b.issueDate || '');
+          if (byIssue !== 0) return byIssue;
+          const byCreated = (a.createdAt || '').localeCompare(b.createdAt || '');
+          if (byCreated !== 0) return byCreated;
+          return (a.invoiceNumber || '').localeCompare(b.invoiceNumber || '');
+        });
+      if (openClientInvoices.length === 0) throw err;
+
+      const totalRemaining = roundCurrency(
+        openClientInvoices.reduce((sum, inv) => sum + getInvoiceBalanceDue(inv), 0)
+      );
+      let left = Math.min(totalRemaining, Math.max(0, roundCurrency(input.amount)));
+      const nowIso = new Date().toISOString();
+      const dStr = nowIso.slice(0, 10).replace(/-/g, '');
+      const rand = Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, '0');
+      const receiptNumber = `REC-${dStr}-${rand}`;
+
+      const updatedMap = new Map<string, InvoiceRecord>();
+      const createdPayments: InvoicePaymentRecord[] = [];
+      let totalAllocated = 0;
+
+      for (const inv of openClientInvoices) {
+        if (left <= 0.001) break;
+        const invDue = getInvoiceBalanceDue(inv);
+        const alloc = roundCurrency(Math.min(invDue, left));
+        if (alloc <= 0) continue;
+
+        const pay: InvoicePaymentRecord = {
+          id: makeOfflineTempId('pay'),
+          invoiceId: inv.id,
+          receiptNumber,
+          amount: alloc,
+          paymentDate: input.paymentDate || nowIso.slice(0, 10),
+          method: input.method,
+          reference: input.reference || '',
+          note: input.note || '',
+          createdByUserId: user.id,
+          createdByName: user.name,
+          createdAt: nowIso,
+        };
+        const nextPaid = Math.min(inv.totalAmount, roundCurrency(getInvoicePaidAmount(inv) + alloc));
+        const nextStatus: InvoiceStatus =
+          nextPaid >= inv.totalAmount && inv.totalAmount > 0 ? 'paid' : 'partial';
+
+        updatedMap.set(inv.id, {
+          ...inv,
+          paidAmount: nextPaid,
+          status: nextStatus,
+          payments: [pay, ...(inv.payments || [])],
+          updatedAt: nowIso,
+        });
+        createdPayments.push(pay);
+        totalAllocated = roundCurrency(totalAllocated + alloc);
+        left = roundCurrency(left - alloc);
+      }
+
+      const nextInvoices = invoices.map((inv) => updatedMap.get(inv.id) || inv);
+      setInvoices(nextInvoices);
+      persistWorkspaceCache(user, { invoices: nextInvoices });
+      await enqueueOfflineOp({
+        workspaceKey: getWorkspaceCacheKey(user),
+        authMode: user.authMode,
+        kind: 'record_bulk_payment',
+        targetId: clientId,
+        payload: input,
+      });
+      setPendingSyncCount((c) => c + 1);
+      showToast(t('pwa.savedOffline'));
+      return {
+        receiptNumber,
+        totalAmount: totalAllocated,
+        invoices: Array.from(updatedMap.values()),
+        payments: createdPayments,
+      };
+    }
+  };
+
   const handleDeletePayment = async (invoiceId: string, paymentId: string) => {
     if (!user || (user.role !== 'owner' && user.role !== 'manager')) return;
     try {
-      const updated =
+      const res =
         user.authMode === 'mobile'
           ? await apiClient.deleteInvoicePayment(invoiceId, paymentId)
           : await supabaseClient.deleteInvoicePayment(invoiceId, paymentId);
-      const nextInvoices = invoices.map((inv) => (inv.id === invoiceId ? updated : inv));
+      const updatedMap = new Map(res.updatedInvoices.map((inv) => [inv.id, inv]));
+      const nextInvoices = invoices.map((inv) => updatedMap.get(inv.id) || inv);
       setInvoices(nextInvoices);
       persistWorkspaceCache(user, { invoices: nextInvoices });
-      if (viewingReceipt?.payment.id === paymentId) {
+      if (
+        viewingReceipt &&
+        (viewingReceipt.payment.id === paymentId ||
+          updatedMap.has(viewingReceipt.invoiceId))
+      ) {
         setViewingReceipt(null);
       }
       void triggerBackgroundSync(user);
-      showToast(t('payments.deletedSuccess'));
+      showToast(
+        res.updatedInvoices.length > 1
+          ? t('payments.bulkDeletedSuccess', { count: res.updatedInvoices.length })
+          : t('payments.deletedSuccess')
+      );
     } catch (err: any) {
       if (!isOfflineNetworkError(err)) {
         showToast(err?.message || 'Failed to delete payment.', 'error');
@@ -2435,32 +2560,48 @@ function InvoiceWorkspace({
       }
       const target = invoiceById.get(invoiceId);
       if (!target) return;
-      const nextPayments = (target.payments || []).filter((p) => p.id !== paymentId);
-      const nextPaid = Math.min(
-        target.totalAmount,
-        roundCurrency(nextPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0))
-      );
-      const nextStatus: InvoiceStatus =
-        target.status === 'draft'
-          ? 'draft'
-          : nextPaid >= target.totalAmount && target.totalAmount > 0
-            ? 'paid'
-            : nextPaid > 0
-              ? 'partial'
-              : 'unpaid';
-      const updatedInvoice: InvoiceRecord = {
-        ...target,
-        paidAmount: nextPaid,
-        status: nextStatus,
-        payments: nextPayments,
-        updatedAt: new Date().toISOString(),
-      };
-      const nextInvoices = invoices.map((inv) =>
-        inv.id === invoiceId ? updatedInvoice : inv
-      );
+      const targetPay = (target.payments || []).find((p) => p.id === paymentId);
+      const sharedReceiptNo = targetPay?.receiptNumber;
+      const nowIso = new Date().toISOString();
+
+      const nextInvoices = invoices.map((inv) => {
+        const shouldTouch =
+          inv.id === invoiceId ||
+          (Boolean(sharedReceiptNo) &&
+            inv.clientId === target.clientId &&
+            (inv.payments || []).some((p) => p.receiptNumber === sharedReceiptNo));
+        if (!shouldTouch) return inv;
+
+        const nextPayments = (inv.payments || []).filter((p) =>
+          sharedReceiptNo ? p.receiptNumber !== sharedReceiptNo : p.id !== paymentId
+        );
+        const nextPaid = Math.min(
+          inv.totalAmount,
+          roundCurrency(nextPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0))
+        );
+        const nextStatus: InvoiceStatus =
+          inv.status === 'draft'
+            ? 'draft'
+            : nextPaid >= inv.totalAmount && inv.totalAmount > 0
+              ? 'paid'
+              : nextPaid > 0
+                ? 'partial'
+                : 'unpaid';
+        return {
+          ...inv,
+          paidAmount: nextPaid,
+          status: nextStatus,
+          payments: nextPayments,
+          updatedAt: nowIso,
+        };
+      });
       setInvoices(nextInvoices);
       persistWorkspaceCache(user, { invoices: nextInvoices });
-      if (viewingReceipt?.payment.id === paymentId) {
+      if (
+        viewingReceipt &&
+        (viewingReceipt.payment.id === paymentId ||
+          (sharedReceiptNo && viewingReceipt.payment.receiptNumber === sharedReceiptNo))
+      ) {
         setViewingReceipt(null);
       }
       await enqueueOfflineOp({
@@ -3064,6 +3205,10 @@ function InvoiceWorkspace({
     () => (collectingInvoiceId ? invoiceById.get(collectingInvoiceId) || null : null),
     [invoiceById, collectingInvoiceId]
   );
+  const collectingBulkClient = useMemo(
+    () => (collectingBulkClientId ? clientById.get(collectingBulkClientId) || null : null),
+    [clientById, collectingBulkClientId]
+  );
   const receiptInvoice = useMemo(() => {
     if (!viewingReceipt) return null;
     return (
@@ -3458,6 +3603,7 @@ function InvoiceWorkspace({
               displayCurrency={displayCurrency}
               onViewInvoice={(inv) => setViewingInvoiceId(inv.id)}
               onCollectPayment={(inv) => setCollectingInvoiceId(inv.id)}
+              onCollectBulkPayment={(cid) => setCollectingBulkClientId(cid)}
               onOpenClientStatement={(cid) => setStatementClientId(cid)}
               onFilterDueInvoices={() => {
                 setFilters((prev) => ({ ...prev, status: 'due' }));
@@ -3792,6 +3938,7 @@ function InvoiceWorkspace({
               setClientModalOpen(true);
             }}
             onView={(client) => setStatementClientId(client.id)}
+            onCollectBulkPayment={(cid) => setCollectingBulkClientId(cid)}
             onEdit={(client) => {
               setEditingClient(client);
               setClientModalOpen(true);
@@ -3920,6 +4067,7 @@ function InvoiceWorkspace({
             onDeleteEntry={(entry) => setDeleteTarget({ kind: 'accountingEntry', item: entry })}
             onOpenClientStatement={(clientId) => setStatementClientId(clientId)}
             onCollectInvoicePayment={(inv) => setCollectingInvoiceId(inv.id)}
+            onCollectBulkPayment={(cid) => setCollectingBulkClientId(cid)}
             onViewInvoice={(inv) => setViewingInvoiceId(inv.id)}
           />
         )}
@@ -4169,7 +4317,7 @@ function InvoiceWorkspace({
             className={
               invoiceModalOpen
                 ? 'hidden no-print'
-                : viewingReceipt || collectingInvoice || viewingInvoice
+                : viewingReceipt || collectingInvoice || collectingBulkClient || viewingInvoice
                   ? 'no-print'
                   : undefined
             }
@@ -4183,6 +4331,7 @@ function InvoiceWorkspace({
               onClose={() => setStatementClientId(null)}
               onViewInvoice={(inv) => setViewingInvoiceId(inv.id)}
               onCollectPayment={(inv) => setCollectingInvoiceId(inv.id)}
+              onCollectBulkPayment={(cid) => setCollectingBulkClientId(cid)}
               onViewReceipt={(inv, payment) =>
                 setViewingReceipt({ invoiceId: inv.id, payment, fallbackInvoice: inv })
               }
@@ -4208,10 +4357,32 @@ function InvoiceWorkspace({
           />
         )}
 
+        {collectingBulkClient && (
+          <BulkPaymentModal
+            client={collectingBulkClient}
+            invoices={invoices}
+            onClose={() => setCollectingBulkClientId(null)}
+            onSubmit={handleRecordBulkPayment}
+            onCompleted={(result) => {
+              setCollectingBulkClientId(null);
+              const firstInv = result.invoices[0];
+              const firstPay = result.payments[0];
+              if (firstInv && firstPay) {
+                setViewingReceipt({
+                  invoiceId: firstInv.id,
+                  payment: firstPay,
+                  fallbackInvoice: firstInv,
+                });
+              }
+            }}
+          />
+        )}
+
         {viewingReceipt && receiptInvoice && (
           <PaymentReceiptModal
             invoice={receiptInvoice}
             payment={viewingReceipt.payment}
+            allClientInvoices={invoices.filter((i) => i.clientId === receiptInvoice.clientId)}
             profile={profileById.get(receiptInvoice.profileId)}
             client={clientById.get(receiptInvoice.clientId)}
             onClose={() => setViewingReceipt(null)}

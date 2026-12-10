@@ -4793,6 +4793,160 @@ async function startServer() {
     });
   });
 
+  app.post('/api/clients/:clientId/payments/bulk', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const userId = req.user!.workspaceOwnerId;
+    const clientId = cleanStr(req.params.clientId, 120);
+    if (!clientId) return res.status(400).json({ error: 'Client ID is required.' });
+
+    const amount = roundMoney(cleanNum(req.body?.amount, 0, 10_000_000_000));
+    if (amount <= 0) {
+      return res.status(400).json({ error: 'Payment amount must be greater than zero.' });
+    }
+
+    const method = VALID_INVOICE_PAYMENT_METHODS.has(req.body?.method) ? req.body.method : 'cash';
+    const paymentDate = cleanStr(req.body?.paymentDate, 20) || new Date().toISOString().slice(0, 10);
+    const reference = cleanStr(req.body?.reference, 120);
+    const note = cleanStr(req.body?.note, 500);
+    const requestedCurrency = cleanStr(req.body?.currency, 10).toUpperCase();
+
+    const rawInvoices = (await db.all(
+      `SELECT * FROM invoices
+       WHERE user_id = ? AND client_id = ? AND status != 'draft'
+       ORDER BY issue_date ASC, created_at ASC, invoice_number ASC`,
+      userId,
+      clientId
+    )) as any[];
+
+    const accessibleInvoices = rawInvoices.filter((inv) => canUserAccessInvoiceRow(req.user!, inv));
+    if (accessibleInvoices.length === 0) {
+      return res.status(404).json({ error: 'No open due invoices found for this customer.' });
+    }
+
+    const targetCurrency = requestedCurrency || String(accessibleInvoices[0].currency || 'BDT').toUpperCase();
+    const currencyMatchedInvoices = accessibleInvoices.filter(
+      (inv) => String(inv.currency || 'BDT').toUpperCase() === targetCurrency
+    );
+
+    const receiptNumber = generateReceiptNumber();
+    const affectedInvoiceIds: string[] = [];
+    const createdPaymentIds: string[] = [];
+    let totalAllocated = 0;
+    let conflictError = '';
+
+    await db.transaction(async (tx) => {
+      const openCandidates: Array<{
+        inv: any;
+        totalAmount: number;
+        currentPaid: number;
+        remaining: number;
+      }> = [];
+
+      for (const inv of currencyMatchedInvoices) {
+        const totalAmount = Math.max(0, roundMoney(Number(inv.total_amount || 0)));
+        const existingPayments = (await tx.all(
+          'SELECT amount FROM invoice_payments WHERE invoice_id = ?',
+          inv.id
+        )) as Array<{ amount: number }>;
+        const recordedSum = roundMoney(
+          existingPayments.reduce((acc, p) => acc + Number(p.amount || 0), 0)
+        );
+        const currentPaid =
+          existingPayments.length > 0
+            ? recordedSum
+            : Math.min(totalAmount, Math.max(0, roundMoney(Number(inv.paid_amount || 0))));
+        const remaining = Math.max(0, roundMoney(totalAmount - currentPaid));
+        if (remaining > 0) {
+          openCandidates.push({ inv, totalAmount, currentPaid, remaining });
+        }
+      }
+
+      const totalRemainingDue = roundMoney(
+        openCandidates.reduce((sum, item) => sum + item.remaining, 0)
+      );
+      if (totalRemainingDue <= 0) {
+        conflictError = 'All open invoices for this customer are already fully paid.';
+        return;
+      }
+      if (amount > totalRemainingDue + 0.01) {
+        conflictError = 'Payment amount exceeds total remaining due across open invoices.';
+        return;
+      }
+
+      let leftToAllocate = Math.min(totalRemainingDue, amount);
+
+      for (const item of openCandidates) {
+        if (leftToAllocate <= 0.001) break;
+        const alloc = roundMoney(Math.min(item.remaining, leftToAllocate));
+        if (alloc <= 0) continue;
+
+        const paymentId = generateId('pay');
+        const nextPaid = Math.min(item.totalAmount, roundMoney(item.currentPaid + alloc));
+        const nextStatus = nextPaid >= item.totalAmount && item.totalAmount > 0 ? 'paid' : 'partial';
+
+        await tx.run(
+          `INSERT INTO invoice_payments (
+             id, invoice_id, user_id, client_id, receipt_number, amount, payment_date, method, reference, note, created_by_user_id, created_by_name
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          paymentId,
+          item.inv.id,
+          userId,
+          item.inv.client_id || clientId,
+          receiptNumber,
+          alloc,
+          paymentDate,
+          method,
+          reference,
+          note,
+          req.user!.id,
+          req.user!.name || ''
+        );
+
+        await tx.run(
+          `UPDATE invoices SET paid_amount = ?, status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?`,
+          nextPaid,
+          nextStatus,
+          item.inv.id,
+          userId
+        );
+
+        affectedInvoiceIds.push(item.inv.id);
+        createdPaymentIds.push(paymentId);
+        totalAllocated = roundMoney(totalAllocated + alloc);
+        leftToAllocate = roundMoney(leftToAllocate - alloc);
+      }
+    });
+
+    if (conflictError) {
+      return res.status(400).json({ error: conflictError });
+    }
+
+    const updatedInvoices = await Promise.all(
+      affectedInvoiceIds.map(async (invId) => {
+        const [updated, lines, payments] = await Promise.all([
+          db.get('SELECT * FROM invoices WHERE id = ?', invId),
+          db.all('SELECT * FROM invoice_line_items WHERE invoice_id = ? ORDER BY sort_order ASC', invId),
+          db.all('SELECT * FROM invoice_payments WHERE invoice_id = ? ORDER BY payment_date DESC, created_at DESC', invId),
+        ]);
+        return mapInvoiceRow(updated, lines, payments);
+      })
+    );
+
+    const createdPayments = (
+      await Promise.all(
+        createdPaymentIds.map((pid) => db.get('SELECT * FROM invoice_payments WHERE id = ?', pid))
+      )
+    )
+      .filter(Boolean)
+      .map(mapInvoicePaymentRow);
+
+    return res.status(201).json({
+      receiptNumber,
+      totalAmount: totalAllocated,
+      invoices: updatedInvoices,
+      payments: createdPayments,
+    });
+  });
+
   app.delete(
     '/api/invoices/:id/payments/:paymentId',
     requireAuth,
@@ -4806,45 +4960,102 @@ async function startServer() {
         return res.status(403).json({ error: 'You only have permission to modify your own invoices.' });
       }
 
-      const totalAmount = Math.max(0, roundMoney(Number(existing.total_amount || 0)));
+      const targetPayment = (await db.get(
+        'SELECT * FROM invoice_payments WHERE id = ? AND invoice_id = ? AND user_id = ?',
+        paymentId,
+        invoiceId,
+        userId
+      )) as any;
+
+      const affectedInvoiceIds = new Set<string>([invoiceId]);
+
+      if (targetPayment?.receipt_number && targetPayment.client_id) {
+        const siblings = (await db.all(
+          'SELECT id, invoice_id FROM invoice_payments WHERE user_id = ? AND client_id = ? AND receipt_number = ?',
+          userId,
+          targetPayment.client_id,
+          targetPayment.receipt_number
+        )) as Array<{ id: string; invoice_id: string }>;
+
+        if (siblings.length > 1) {
+          for (const sib of siblings) {
+            const sibInv = (await db.get(
+              'SELECT * FROM invoices WHERE id = ? AND user_id = ?',
+              sib.invoice_id,
+              userId
+            )) as any;
+            if (sibInv && !canUserAccessInvoiceRow(req.user!, sibInv)) {
+              return res.status(403).json({
+                error: 'You do not have permission to reverse all invoices on this combined receipt.',
+              });
+            }
+            if (sibInv) affectedInvoiceIds.add(sib.invoice_id);
+          }
+        }
+      }
 
       await db.transaction(async (tx) => {
-        await tx.run(
-          'DELETE FROM invoice_payments WHERE id = ? AND invoice_id = ? AND user_id = ?',
-          paymentId,
-          invoiceId,
-          userId
-        );
-        const sumRow = (await tx.get(
-          'SELECT COALESCE(SUM(amount), 0) AS total_paid FROM invoice_payments WHERE invoice_id = ?',
-          invoiceId
-        )) as { total_paid?: number } | undefined;
-        const nextPaid = Math.min(totalAmount, Math.max(0, roundMoney(Number(sumRow?.total_paid || 0))));
-        const nextStatus =
-          existing.status === 'draft'
-            ? 'draft'
-            : nextPaid >= totalAmount && totalAmount > 0
-              ? 'paid'
-              : nextPaid > 0
-                ? 'partial'
-                : 'unpaid';
+        if (targetPayment?.receipt_number && targetPayment.client_id && affectedInvoiceIds.size > 1) {
+          await tx.run(
+            'DELETE FROM invoice_payments WHERE user_id = ? AND client_id = ? AND receipt_number = ?',
+            userId,
+            targetPayment.client_id,
+            targetPayment.receipt_number
+          );
+        } else {
+          await tx.run(
+            'DELETE FROM invoice_payments WHERE id = ? AND invoice_id = ? AND user_id = ?',
+            paymentId,
+            invoiceId,
+            userId
+          );
+        }
 
-        await tx.run(
-          `UPDATE invoices SET paid_amount = ?, status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?`,
-          nextPaid,
-          nextStatus,
-          invoiceId,
-          userId
-        );
+        for (const invId of affectedInvoiceIds) {
+          const invRow = (await tx.get(
+            'SELECT id, total_amount, status FROM invoices WHERE id = ? AND user_id = ?',
+            invId,
+            userId
+          )) as any;
+          if (!invRow) continue;
+          const totalAmount = Math.max(0, roundMoney(Number(invRow.total_amount || 0)));
+          const sumRow = (await tx.get(
+            'SELECT COALESCE(SUM(amount), 0) AS total_paid FROM invoice_payments WHERE invoice_id = ?',
+            invId
+          )) as { total_paid?: number } | undefined;
+          const nextPaid = Math.min(totalAmount, Math.max(0, roundMoney(Number(sumRow?.total_paid || 0))));
+          const nextStatus =
+            invRow.status === 'draft'
+              ? 'draft'
+              : nextPaid >= totalAmount && totalAmount > 0
+                ? 'paid'
+                : nextPaid > 0
+                  ? 'partial'
+                  : 'unpaid';
+
+          await tx.run(
+            `UPDATE invoices SET paid_amount = ?, status = ?, updated_at = datetime('now') WHERE id = ? AND user_id = ?`,
+            nextPaid,
+            nextStatus,
+            invId,
+            userId
+          );
+        }
       });
 
-      const [updated, lines, payments] = await Promise.all([
-        db.get('SELECT * FROM invoices WHERE id = ?', invoiceId),
-        db.all('SELECT * FROM invoice_line_items WHERE invoice_id = ? ORDER BY sort_order ASC', invoiceId),
-        db.all('SELECT * FROM invoice_payments WHERE invoice_id = ? ORDER BY payment_date DESC, created_at DESC', invoiceId),
-      ]);
+      const updatedInvoices = await Promise.all(
+        Array.from(affectedInvoiceIds).map(async (invId) => {
+          const [updated, lines, payments] = await Promise.all([
+            db.get('SELECT * FROM invoices WHERE id = ?', invId),
+            db.all('SELECT * FROM invoice_line_items WHERE invoice_id = ? ORDER BY sort_order ASC', invId),
+            db.all('SELECT * FROM invoice_payments WHERE invoice_id = ? ORDER BY payment_date DESC, created_at DESC', invId),
+          ]);
+          return mapInvoiceRow(updated, lines, payments);
+        })
+      );
 
-      return res.json({ invoice: mapInvoiceRow(updated, lines, payments) });
+      const primaryInvoice = updatedInvoices.find((inv) => inv.id === invoiceId) || updatedInvoices[0];
+      return res.json({ invoice: primaryInvoice, updatedInvoices });
     }
   );
 

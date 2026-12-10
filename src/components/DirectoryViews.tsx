@@ -44,7 +44,7 @@ import {
 import { PaginationBar } from './PaginationBar';
 import { downloadInvoicePdf, InvoiceSheet, TEMPLATE_OPTIONS } from './InvoiceTemplates';
 import { ConfirmResetModal } from './EntityModals';
-import { PrettySelect } from './PrettySelect';
+import { getClientDotClass, PrettySelect } from './PrettySelect';
 import { PWAInstallButton } from './PWAComponents';
 import { BanglaFont, LanguageSwitcher, useLanguage } from '../lib/i18n';
 import {
@@ -72,6 +72,7 @@ export const ClientsView = React.memo(function ClientsView({
   canDelete = true,
   onAdd,
   onView,
+  onCollectBulkPayment,
   onEdit,
   onDelete,
   onNotify,
@@ -82,6 +83,7 @@ export const ClientsView = React.memo(function ClientsView({
   canDelete?: boolean;
   onAdd: () => void;
   onView: (client: ClientRecord) => void;
+  onCollectBulkPayment?: (clientId: string) => void;
   onEdit: (client: ClientRecord) => void;
   onDelete: (client: ClientRecord) => void;
   onNotify?: (msg: string) => void;
@@ -267,6 +269,11 @@ export const ClientsView = React.memo(function ClientsView({
                           >
                             {checked && <Check className="w-3 h-3" strokeWidth={3} />}
                           </button>
+                          <span
+                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${getClientDotClass(
+                              client.id || client.name
+                            )}`}
+                          />
                           <span className="font-medium text-slate-900">{client.name}</span>
                         </div>
                       </td>
@@ -318,6 +325,15 @@ export const ClientsView = React.memo(function ClientsView({
                               </button>
                             );
                           })()}
+                          {stat && stat.due > 0 && onCollectBulkPayment && (
+                            <button
+                              type="button"
+                              onClick={() => onCollectBulkPayment(client.id)}
+                              className="px-3.5 py-1.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                            >
+                              {t('payments.collectBtn')}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onView(client)}

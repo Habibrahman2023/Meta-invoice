@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
   Image as ImageIcon,
+  Layers,
   Printer,
   Receipt,
   Wallet,
@@ -11,6 +12,7 @@ import {
 import {
   BusinessProfile,
   ClientRecord,
+  CurrencyCode,
   formatDisplayDate,
   formatMoney,
   getInvoiceBalanceDue,
@@ -20,14 +22,19 @@ import {
   InvoiceRecord,
   roundCurrency,
 } from '../types/invoice';
-import type { InvoicePaymentInput } from '../lib/dataService';
+import type {
+  BulkClientPaymentInput,
+  BulkClientPaymentResult,
+  InvoicePaymentInput,
+} from '../lib/dataService';
 import { tEn, TranslationKey, useLanguage } from '../lib/i18n';
-import { PrettySelect } from './PrettySelect';
+import { getClientDotClass, PrettySelect } from './PrettySelect';
 import { downloadInvoicePdf } from './InvoiceTemplates';
 import {
   buildWhatsAppUrl,
   copyInvoiceAsImage,
   downloadInvoiceAsImage,
+  renderBulkPaymentReceiptWhatsAppMessage,
   renderPaymentReceiptWhatsAppMessage,
   WhatsAppIcon,
 } from '../lib/shareUtils';
@@ -54,6 +61,16 @@ export function getPaymentMethodLabel(
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
+}
+
+function sortInvoicesOldestFirst(list: InvoiceRecord[]): InvoiceRecord[] {
+  return list.slice().sort((a, b) => {
+    const byIssue = (a.issueDate || '').localeCompare(b.issueDate || '');
+    if (byIssue !== 0) return byIssue;
+    const byCreated = (a.createdAt || '').localeCompare(b.createdAt || '');
+    if (byCreated !== 0) return byCreated;
+    return (a.invoiceNumber || '').localeCompare(b.invoiceNumber || '');
+  });
 }
 
 interface RecordPaymentModalProps {
@@ -333,9 +350,479 @@ export function RecordPaymentModal({
   );
 }
 
+interface BulkPaymentModalProps {
+  client: ClientRecord | null;
+  invoices: InvoiceRecord[];
+  onClose: () => void;
+  onSubmit: (
+    clientId: string,
+    input: BulkClientPaymentInput
+  ) => Promise<BulkClientPaymentResult>;
+  onCompleted: (result: BulkClientPaymentResult) => void;
+}
+
+export function BulkPaymentModal({
+  client,
+  invoices,
+  onClose,
+  onSubmit,
+  onCompleted,
+}: BulkPaymentModalProps) {
+  const { t } = useLanguage();
+  const [amountInput, setAmountInput] = useState('');
+  const [paymentDate, setPaymentDate] = useState(todayIso());
+  const [method, setMethod] = useState<InvoicePaymentMethod>('cash');
+  const [reference, setReference] = useState('');
+  const [note, setNote] = useState('');
+  const [selectedCurrency, setSelectedCurrency] = useState<CurrencyCode>('BDT');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const allClientDueInvoices = useMemo(() => {
+    if (!client) return [];
+    return sortInvoicesOldestFirst(
+      invoices.filter(
+        (inv) =>
+          inv.clientId === client.id &&
+          inv.status !== 'draft' &&
+          getInvoiceBalanceDue(inv) > 0
+      )
+    );
+  }, [client, invoices]);
+
+  const availableCurrencies = useMemo(() => {
+    const seen = new Set<CurrencyCode>();
+    for (const inv of allClientDueInvoices) {
+      seen.add(inv.currency);
+    }
+    return Array.from(seen);
+  }, [allClientDueInvoices]);
+
+  const activeCurrency: CurrencyCode = availableCurrencies.includes(selectedCurrency)
+    ? selectedCurrency
+    : availableCurrencies[0] || 'BDT';
+
+  const openInvoices = useMemo(
+    () => allClientDueInvoices.filter((inv) => inv.currency === activeCurrency),
+    [allClientDueInvoices, activeCurrency]
+  );
+
+  const totalDue = useMemo(
+    () =>
+      roundCurrency(
+        openInvoices.reduce((sum, inv) => sum + getInvoiceBalanceDue(inv), 0)
+      ),
+    [openInvoices]
+  );
+
+  useEffect(() => {
+    if (!client) return;
+    const defaultCurr = availableCurrencies[0] || 'BDT';
+    setSelectedCurrency(defaultCurr);
+    const matching = allClientDueInvoices.filter((inv) => inv.currency === defaultCurr);
+    const due = roundCurrency(
+      matching.reduce((sum, inv) => sum + getInvoiceBalanceDue(inv), 0)
+    );
+    setAmountInput(due > 0 ? String(due) : '');
+    setPaymentDate(todayIso());
+    setMethod('cash');
+    setReference('');
+    setNote('');
+    setError('');
+  }, [client?.id]);
+
+  if (!client) return null;
+
+  const numericAmount = roundCurrency(Number(amountInput) || 0);
+  const isValidAmount = numericAmount > 0 && numericAmount <= totalDue + 0.01;
+  const clampedAmount = Math.min(totalDue, Math.max(0, numericAmount));
+  const afterTotalDue = Math.max(0, roundCurrency(totalDue - clampedAmount));
+  const willSettleAll = isValidAmount && afterTotalDue <= 0;
+
+  // Live automatic FIFO allocation preview (oldest invoice first)
+  let remainingToAllocate = isValidAmount ? clampedAmount : 0;
+  const fifoPreview = openInvoices.map((inv) => {
+    const invDue = getInvoiceBalanceDue(inv);
+    const allocated =
+      remainingToAllocate > 0
+        ? roundCurrency(Math.min(invDue, remainingToAllocate))
+        : 0;
+    remainingToAllocate = roundCurrency(Math.max(0, remainingToAllocate - allocated));
+    const afterDue = Math.max(0, roundCurrency(invDue - allocated));
+    const outcome: 'paid' | 'partial' | 'untouched' =
+      allocated <= 0 ? 'untouched' : afterDue <= 0 ? 'paid' : 'partial';
+    return {
+      invoice: inv,
+      currentDue: invDue,
+      allocated,
+      afterDue,
+      outcome,
+    };
+  });
+
+  const methodOptions: { value: InvoicePaymentMethod; label: string; dotClass: string }[] = [
+    { value: 'cash', label: t('payments.methodCash'), dotClass: 'bg-[#BBF7D0]' },
+    { value: 'bkash', label: t('payments.methodBkash'), dotClass: 'bg-[#FBCFE8]' },
+    { value: 'nagad', label: t('payments.methodNagad'), dotClass: 'bg-[#FDE047]' },
+    { value: 'bank', label: t('payments.methodBank'), dotClass: 'bg-[#C7D2FE]' },
+    { value: 'card', label: t('payments.methodCard'), dotClass: 'bg-[#E5E7EB]' },
+    { value: 'other', label: t('payments.methodOther'), dotClass: 'bg-[#CBD5E1]' },
+  ];
+
+  const handleSwitchCurrency = (curr: CurrencyCode) => {
+    setSelectedCurrency(curr);
+    const matching = allClientDueInvoices.filter((inv) => inv.currency === curr);
+    const due = roundCurrency(
+      matching.reduce((sum, inv) => sum + getInvoiceBalanceDue(inv), 0)
+    );
+    setAmountInput(due > 0 ? String(due) : '');
+    setError('');
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (!isValidAmount || totalDue <= 0) {
+      setError(t('payments.invalidAmount'));
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const result = await onSubmit(client.id, {
+        amount: clampedAmount,
+        paymentDate: paymentDate || todayIso(),
+        method,
+        reference: reference.trim(),
+        note: note.trim(),
+        currency: activeCurrency,
+      });
+      onCompleted(result);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to record payment.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[58] bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+      <div className="bg-white w-full max-w-2xl rounded-[28px] shadow-2xl border border-slate-200/80 overflow-hidden my-auto max-h-[94vh] flex flex-col">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-slate-200/80 flex items-center justify-between gap-3 bg-[#F8F9FB] shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+              <Layers className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base font-bold text-slate-900 truncate">
+                {t('payments.bulkTitle')}
+              </h2>
+              <p className="text-xs text-slate-500 flex items-center gap-1.5 mt-0.5 truncate">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${getClientDotClass(
+                    client.id || client.name
+                  )}`}
+                />
+                <span className="font-semibold text-slate-700 truncate">{client.name}</span>
+                <span>·</span>
+                <span className="truncate">
+                  {t('payments.bulkSubtitle', { count: openInvoices.length })}
+                </span>
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={t('common.close')}
+            className="p-2 rounded-full text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto flex-1">
+          {error && (
+            <div className="px-3.5 py-2.5 rounded-2xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-700 font-medium">
+              {error}
+            </div>
+          )}
+
+          {openInvoices.length === 0 ? (
+            <div className="py-8 text-center text-sm text-slate-500">
+              {t('payments.noDueInvoices')}
+            </div>
+          ) : (
+            <>
+              {/* Currency selector if customer has multi-currency open dues */}
+              {availableCurrencies.length > 1 && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  {availableCurrencies.map((curr) => (
+                    <button
+                      key={curr}
+                      type="button"
+                      onClick={() => handleSwitchCurrency(curr)}
+                      className={`px-3 py-1 rounded-full text-xs font-bold transition-colors cursor-pointer ${
+                        activeCurrency === curr
+                          ? 'bg-[#1677FF] text-white'
+                          : 'bg-[#F4F5F7] text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      {curr}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Summary Strip */}
+              <div className="grid grid-cols-2 gap-3 bg-[#F4F5F7] rounded-2xl p-3.5">
+                <div>
+                  <p className="text-[11px] font-medium text-slate-500">
+                    {t('payments.openInvoicesCount')}
+                  </p>
+                  <p className="text-base font-mono font-bold text-slate-900 tabular-nums mt-0.5">
+                    {openInvoices.length}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="text-[11px] font-medium text-slate-500">
+                    {t('payments.totalClientDue')}
+                  </p>
+                  <p className="text-base font-mono font-extrabold text-red-600 tabular-nums mt-0.5">
+                    {formatMoney(totalDue, activeCurrency)}
+                  </p>
+                </div>
+              </div>
+
+              {/* Amount Paying Now */}
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="text-xs font-semibold text-slate-700">
+                    {t('payments.amountLabel')}
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setAmountInput(String(roundCurrency(totalDue / 2)))}
+                      className="px-2.5 py-1 rounded-full bg-[#F4F5F7] hover:bg-slate-200 text-[11px] font-semibold text-slate-700 transition-colors cursor-pointer"
+                    >
+                      {t('payments.halfDueBtn')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAmountInput(String(totalDue))}
+                      className="px-2.5 py-1 rounded-full bg-blue-50 hover:bg-blue-100 text-[11px] font-semibold text-[#1677FF] transition-colors cursor-pointer"
+                    >
+                      {t('payments.fullDueBtn')}
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="number"
+                  min="0.01"
+                  max={totalDue}
+                  step="any"
+                  required
+                  autoFocus
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  className="no-number-spinner w-full px-4 py-2.5 rounded-2xl bg-[#F4F5F7] focus:bg-white border border-slate-200 focus:border-[#1677FF] text-lg font-mono font-bold text-slate-900 tabular-nums outline-none"
+                />
+
+                {isValidAmount && (
+                  <div className="mt-2 flex items-center justify-between text-xs">
+                    <span className="text-slate-600">
+                      {t('payments.afterTotalDue')}{' '}
+                      <strong className="font-mono tabular-nums text-slate-900">
+                        {formatMoney(afterTotalDue, activeCurrency)}
+                      </strong>
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        willSettleAll ? 'text-emerald-700' : 'text-amber-700'
+                      }`}
+                    >
+                      {willSettleAll ? t('payments.willSettleFull') : t('payments.willStayPartial')}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Live Automatic FIFO Allocation Preview Table */}
+              <div className="rounded-2xl border border-slate-200/90 overflow-hidden bg-[#FAFBFD]">
+                <div className="px-3.5 py-2.5 bg-[#F4F5F7] border-b border-slate-200/80 flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">
+                    {t('payments.fifoPreviewTitle')}
+                  </span>
+                </div>
+                <div className="max-h-52 overflow-y-auto">
+                  <table className="w-full border-collapse text-xs">
+                    <thead>
+                      <tr className="text-left text-[11px] font-semibold text-slate-500 border-b border-slate-200/70 bg-white">
+                        <th className="py-2 pl-3.5 pr-2">{t('payments.fifoColInvoice')}</th>
+                        <th className="py-2 px-2 text-right">{t('payments.fifoColDue')}</th>
+                        <th className="py-2 px-2 text-right">{t('payments.fifoColDeduct')}</th>
+                        <th className="py-2 pl-2 pr-3.5 text-right">{t('payments.fifoColAfter')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200/60">
+                      {fifoPreview.map((row) => (
+                        <tr
+                          key={row.invoice.id}
+                          className={
+                            row.allocated > 0
+                              ? 'bg-emerald-50/35'
+                              : 'bg-white opacity-70'
+                          }
+                        >
+                          <td className="py-2.5 pl-3.5 pr-2">
+                            <p className="font-mono font-bold text-slate-900">
+                              {row.invoice.invoiceNumber}
+                            </p>
+                            <p className="text-[11px] text-slate-500 font-mono">
+                              {formatDisplayDate(row.invoice.issueDate)}
+                            </p>
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                            {formatMoney(row.currentDue, activeCurrency)}
+                          </td>
+                          <td className="py-2.5 px-2 text-right font-mono font-bold tabular-nums whitespace-nowrap">
+                            {row.allocated > 0 ? (
+                              <span className="text-emerald-700">
+                                -{formatMoney(row.allocated, activeCurrency)}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 pl-2 pr-3.5 text-right whitespace-nowrap">
+                            <div className="inline-flex flex-col items-end">
+                              <span
+                                className={`font-mono font-bold tabular-nums ${
+                                  row.afterDue <= 0 ? 'text-emerald-700' : 'text-slate-900'
+                                }`}
+                              >
+                                {formatMoney(row.afterDue, activeCurrency)}
+                              </span>
+                              <span
+                                className={`text-[10px] font-bold ${
+                                  row.outcome === 'paid'
+                                    ? 'text-emerald-700'
+                                    : row.outcome === 'partial'
+                                      ? 'text-amber-700'
+                                      : 'text-slate-400'
+                                }`}
+                              >
+                                {row.outcome === 'paid'
+                                  ? t('payments.fifoFullyPaid')
+                                  : row.outcome === 'partial'
+                                    ? t('payments.fifoPartial')
+                                    : t('payments.fifoUntouched')}
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Date + Method */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    {t('payments.dateLabel')}
+                  </label>
+                  <input
+                    type="date"
+                    value={paymentDate}
+                    onChange={(e) => setPaymentDate(e.target.value)}
+                    required
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#F4F5F7] focus:bg-white border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm font-mono tabular-nums text-slate-900 outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    {t('payments.methodLabel')}
+                  </label>
+                  <PrettySelect
+                    value={method}
+                    onChange={(next) => setMethod(next as InvoicePaymentMethod)}
+                    ariaLabel={t('payments.methodLabel')}
+                    align="right"
+                    showTriggerDot
+                    triggerClassName="w-full px-3.5 py-2.5 rounded-xl bg-[#F4F5F7] hover:bg-slate-200/70 border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm text-slate-900"
+                    options={methodOptions}
+                  />
+                </div>
+              </div>
+
+              {/* Optional Reference & Note */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    {t('payments.refLabel')}
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={reference}
+                    onChange={(e) => setReference(e.target.value)}
+                    placeholder={t('payments.refPlaceholder')}
+                    className="w-full px-3.5 py-2 rounded-xl bg-[#F4F5F7] focus:bg-white border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm text-slate-900 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    {t('payments.noteLabel')}
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={400}
+                    value={note}
+                    onChange={(e) => setNote(e.target.value)}
+                    placeholder={t('payments.notePlaceholder')}
+                    className="w-full px-3.5 py-2 rounded-xl bg-[#F4F5F7] focus:bg-white border border-slate-200 focus:border-[#1677FF] text-xs sm:text-sm text-slate-900 outline-none"
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          <div className="pt-2 flex items-center justify-end gap-2.5 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2.5 rounded-full bg-[#F4F5F7] hover:bg-slate-200 text-slate-700 text-xs sm:text-sm font-semibold transition-colors cursor-pointer"
+            >
+              {t('common.cancel')}
+            </button>
+            {openInvoices.length > 0 && (
+              <button
+                type="submit"
+                disabled={saving || !isValidAmount}
+                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-full bg-[#1677FF] hover:bg-[#0E63E0] disabled:opacity-55 text-white text-xs sm:text-sm font-semibold transition-colors cursor-pointer"
+              >
+                <Receipt className="w-4 h-4" />
+                {saving ? t('payments.saving') : t('payments.saveAndSlip')}
+              </button>
+            )}
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
 interface PaymentReceiptModalProps {
   invoice: InvoiceRecord | null;
   payment: InvoicePaymentRecord | null;
+  allClientInvoices?: InvoiceRecord[];
   profile?: BusinessProfile;
   client?: ClientRecord;
   onClose: () => void;
@@ -345,6 +832,7 @@ interface PaymentReceiptModalProps {
 export function PaymentReceiptModal({
   invoice,
   payment,
+  allClientInvoices,
   profile,
   client,
   onClose,
@@ -358,23 +846,97 @@ export function PaymentReceiptModal({
 
   if (!invoice || !payment) return null;
 
+  // Detect whether this receipt number spans multiple invoices for the same client (FIFO bulk payment)
+  const clientScopeInvoices =
+    allClientInvoices && allClientInvoices.length > 0
+      ? allClientInvoices.filter(
+          (inv) =>
+            inv.clientId === invoice.clientId &&
+            inv.currency === invoice.currency &&
+            inv.status !== 'draft'
+        )
+      : [invoice];
+
+  const groupedAllocations: Array<{
+    invoice: InvoiceRecord;
+    payment: InvoicePaymentRecord;
+    allocated: number;
+    remainingAfter: number;
+  }> = [];
+
+  if (payment.receiptNumber) {
+    const sortedScope = sortInvoicesOldestFirst(clientScopeInvoices);
+    for (const inv of sortedScope) {
+      const matchingPays = (inv.payments || []).filter(
+        (p) => p.receiptNumber === payment.receiptNumber
+      );
+      if (matchingPays.length > 0) {
+        const allocated = roundCurrency(
+          matchingPays.reduce((sum, p) => sum + Number(p.amount || 0), 0)
+        );
+        groupedAllocations.push({
+          invoice: inv,
+          payment: matchingPays[0],
+          allocated,
+          remainingAfter: getInvoiceBalanceDue(inv),
+        });
+      }
+    }
+  }
+
+  const isCombined = groupedAllocations.length > 1;
+  const totalReceivedInSlip = isCombined
+    ? roundCurrency(groupedAllocations.reduce((sum, item) => sum + item.allocated, 0))
+    : payment.amount;
+
   const paidTotal = getInvoicePaidAmount(invoice);
   const balanceDue = getInvoiceBalanceDue(invoice);
+
+  const currentClientTotalDue = isCombined
+    ? roundCurrency(
+        clientScopeInvoices.reduce((sum, inv) => sum + getInvoiceBalanceDue(inv), 0)
+      )
+    : balanceDue;
+  const previousClientTotalDue = isCombined
+    ? roundCurrency(currentClientTotalDue + totalReceivedInSlip)
+    : roundCurrency(balanceDue + payment.amount);
+
   const methodLabel = getPaymentMethodLabel(payment.method, t);
   const slipMethodLabel = getPaymentMethodLabel(payment.method, tEn);
-  const isSettled = balanceDue <= 0;
+  const isSettled = isCombined ? currentClientTotalDue <= 0 : balanceDue <= 0;
 
-  const waMessage = renderPaymentReceiptWhatsAppMessage({
-    invoice,
-    payment,
-    businessName: profile?.name || invoice.profileName,
-    clientName: client?.name || invoice.clientName,
-    methodLabel,
-    lang,
-  });
+  const waMessage = isCombined
+    ? renderBulkPaymentReceiptWhatsAppMessage({
+        receiptNumber: payment.receiptNumber,
+        paymentDate: payment.paymentDate,
+        methodLabel,
+        reference: payment.reference,
+        currency: invoice.currency,
+        totalReceived: totalReceivedInSlip,
+        previousTotalDue: previousClientTotalDue,
+        remainingTotalDue: currentClientTotalDue,
+        allocations: groupedAllocations.map((item) => ({
+          invoiceNumber: item.invoice.invoiceNumber,
+          allocated: item.allocated,
+          remainingAfter: item.remainingAfter,
+        })),
+        businessName: profile?.name || invoice.profileName,
+        clientName: client?.name || invoice.clientName,
+        lang,
+      })
+    : renderPaymentReceiptWhatsAppMessage({
+        invoice,
+        payment,
+        businessName: profile?.name || invoice.profileName,
+        clientName: client?.name || invoice.clientName,
+        methodLabel,
+        lang,
+      });
   const whatsappUrl = buildWhatsAppUrl(client?.phoneNumber, waMessage);
 
-  const fileStem = `${payment.receiptNumber}_${invoice.invoiceNumber}`;
+  const fileStem = isCombined
+    ? `${payment.receiptNumber}_${client?.name || invoice.clientName}`
+    : `${payment.receiptNumber}_${invoice.invoiceNumber}`;
 
   const handleCopyImage = async () => {
     if (!sheetRef.current) return;
@@ -426,10 +988,13 @@ export function PaymentReceiptModal({
               </div>
               <div className="min-w-0">
                 <h2 className="text-base font-bold text-slate-900 truncate">
-                  {t('receipt.modalTitle')}
+                  {isCombined ? t('receipt.combinedModalTitle') : t('receipt.modalTitle')}
                 </h2>
                 <p className="text-xs font-mono text-slate-500 tabular-nums truncate">
-                  {payment.receiptNumber} · #{invoice.invoiceNumber}
+                  {payment.receiptNumber} ·{' '}
+                  {isCombined
+                    ? groupedAllocations.map((a) => `#${a.invoice.invoiceNumber}`).join(', ')
+                    : `#${invoice.invoiceNumber}`}
                 </p>
               </div>
             </div>
@@ -522,7 +1087,7 @@ export function PaymentReceiptModal({
 
                   <div className="text-right shrink-0">
                     <p className="text-xs font-bold tracking-widest text-[#1677FF] uppercase">
-                      {tEn('receipt.title')}
+                      {isCombined ? tEn('receipt.combinedTitle') : tEn('receipt.title')}
                     </p>
                     <p className="font-mono font-bold text-slate-900 text-sm sm:text-base tabular-nums mt-0.5">
                       {payment.receiptNumber}
@@ -540,7 +1105,7 @@ export function PaymentReceiptModal({
                       {tEn('receipt.amountReceived')}
                     </p>
                     <p className="text-2xl sm:text-3xl font-extrabold font-mono text-slate-900 tabular-nums mt-0.5">
-                      {formatMoney(payment.amount, invoice.currency)}
+                      {formatMoney(totalReceivedInSlip, invoice.currency)}
                     </p>
                   </div>
                   <div className="text-right">
@@ -575,9 +1140,15 @@ export function PaymentReceiptModal({
 
                   <div className="space-y-2">
                     <div className="flex justify-between gap-3">
-                      <span className="text-slate-500 text-xs">{tEn('receipt.forInvoice')}</span>
-                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                        {invoice.invoiceNumber}
+                      <span className="text-slate-500 text-xs">
+                        {isCombined ? tEn('receipt.invoicesCovered') : tEn('receipt.forInvoice')}
+                      </span>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums text-right">
+                        {isCombined
+                          ? tEn('receipt.invoicesCoveredValue', {
+                              count: groupedAllocations.length,
+                            })
+                          : invoice.invoiceNumber}
                       </span>
                     </div>
                     <div className="flex justify-between gap-3">
@@ -599,37 +1170,130 @@ export function PaymentReceiptModal({
                   </div>
                 </div>
 
-                {/* Invoice Running Balance Breakdown */}
-                <div className="border-t border-b border-slate-200 py-4 grid grid-cols-3 gap-3 text-center">
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500">
-                      {tEn('receipt.invoiceTotal')}
-                    </p>
-                    <p className="font-mono font-bold text-slate-900 text-sm sm:text-base tabular-nums mt-0.5">
-                      {formatMoney(invoice.totalAmount, invoice.currency)}
-                    </p>
+                {/* Combined Multi-Invoice Breakdown Table OR Single-Invoice Summary */}
+                {isCombined ? (
+                  <>
+                    <div className="space-y-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        {tEn('receipt.allocationBreakdown')}
+                      </p>
+                      <div className="border border-slate-200 rounded-xl overflow-hidden">
+                        <table className="w-full border-collapse text-xs">
+                          <thead>
+                            <tr className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-200">
+                              <th className="py-2 pl-3 pr-2 text-left">
+                                {tEn('receipt.colInvoice')}
+                              </th>
+                              <th className="py-2 px-2 text-right">
+                                {tEn('receipt.colBill')}
+                              </th>
+                              <th className="py-2 px-2 text-right">
+                                {tEn('receipt.colPaidNow')}
+                              </th>
+                              <th className="py-2 pl-2 pr-3 text-right">
+                                {tEn('receipt.colBalance')}
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/80">
+                            {groupedAllocations.map((item) => (
+                              <tr key={item.invoice.id}>
+                                <td className="py-2.5 pl-3 pr-2">
+                                  <p className="font-mono font-bold text-slate-900">
+                                    {item.invoice.invoiceNumber}
+                                  </p>
+                                  <p className="text-[10px] text-slate-500 font-mono">
+                                    {formatDisplayDate(item.invoice.issueDate)}
+                                  </p>
+                                </td>
+                                <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                                  {formatMoney(item.invoice.totalAmount, invoice.currency)}
+                                </td>
+                                <td className="py-2.5 px-2 text-right font-mono font-bold tabular-nums text-emerald-700 whitespace-nowrap">
+                                  {formatMoney(item.allocated, invoice.currency)}
+                                </td>
+                                <td className="py-2.5 pl-2 pr-3 text-right font-mono font-bold tabular-nums whitespace-nowrap">
+                                  {item.remainingAfter <= 0 ? (
+                                    <span className="text-emerald-700">
+                                      {tEn('payments.fifoFullyPaid')}
+                                    </span>
+                                  ) : (
+                                    <span className="text-red-600">
+                                      {formatMoney(item.remainingAfter, invoice.currency)}
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Customer Overall Running Balance Summary */}
+                    <div className="border-t border-b border-slate-200 py-4 grid grid-cols-3 gap-3 text-center">
+                      <div>
+                        <p className="text-[11px] font-medium text-slate-500">
+                          {tEn('receipt.previousTotalDue')}
+                        </p>
+                        <p className="font-mono font-bold text-slate-900 text-sm sm:text-base tabular-nums mt-0.5">
+                          {formatMoney(previousClientTotalDue, invoice.currency)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[11px] font-medium text-slate-500">
+                          {tEn('receipt.paidInThisSlip')}
+                        </p>
+                        <p className="font-mono font-bold text-emerald-700 text-sm sm:text-base tabular-nums mt-0.5">
+                          {formatMoney(totalReceivedInSlip, invoice.currency)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[11px] font-medium text-slate-500">
+                          {tEn('receipt.currentTotalDue')}
+                        </p>
+                        <p
+                          className={`font-mono font-bold text-sm sm:text-base tabular-nums mt-0.5 ${
+                            currentClientTotalDue > 0 ? 'text-red-600' : 'text-emerald-700'
+                          }`}
+                        >
+                          {formatMoney(currentClientTotalDue, invoice.currency)}
+                        </p>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div className="border-t border-b border-slate-200 py-4 grid grid-cols-3 gap-3 text-center">
+                    <div>
+                      <p className="text-[11px] font-medium text-slate-500">
+                        {tEn('receipt.invoiceTotal')}
+                      </p>
+                      <p className="font-mono font-bold text-slate-900 text-sm sm:text-base tabular-nums mt-0.5">
+                        {formatMoney(invoice.totalAmount, invoice.currency)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] font-medium text-slate-500">
+                        {tEn('receipt.totalPaid')}
+                      </p>
+                      <p className="font-mono font-bold text-emerald-700 text-sm sm:text-base tabular-nums mt-0.5">
+                        {formatMoney(paidTotal, invoice.currency)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] font-medium text-slate-500">
+                        {tEn('receipt.remainingDue')}
+                      </p>
+                      <p
+                        className={`font-mono font-bold text-sm sm:text-base tabular-nums mt-0.5 ${
+                          balanceDue > 0 ? 'text-red-600' : 'text-emerald-700'
+                        }`}
+                      >
+                        {formatMoney(balanceDue, invoice.currency)}
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500">
-                      {tEn('receipt.totalPaid')}
-                    </p>
-                    <p className="font-mono font-bold text-emerald-700 text-sm sm:text-base tabular-nums mt-0.5">
-                      {formatMoney(paidTotal, invoice.currency)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500">
-                      {tEn('receipt.remainingDue')}
-                    </p>
-                    <p
-                      className={`font-mono font-bold text-sm sm:text-base tabular-nums mt-0.5 ${
-                        balanceDue > 0 ? 'text-red-600' : 'text-emerald-700'
-                      }`}
-                    >
-                      {formatMoney(balanceDue, invoice.currency)}
-                    </p>
-                  </div>
-                </div>
+                )}
 
                 {/* Signatures & Footer */}
                 <div className="flex items-end justify-between gap-6 pt-4">

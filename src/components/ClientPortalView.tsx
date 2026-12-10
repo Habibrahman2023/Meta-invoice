@@ -1328,6 +1328,7 @@ export function ClientPortalView({
         <PaymentReceiptModal
           invoice={viewingReceipt.invoice}
           payment={viewingReceipt.payment}
+          allClientInvoices={clientInvoices}
           profile={profileById.get(viewingReceipt.invoice.profileId) || businessProfile}
           client={client}
           onClose={() => setViewingReceipt(null)}

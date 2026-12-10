@@ -50,6 +50,7 @@ export type OutboxOpKind =
   | 'update_invoice_template'
   | 'delete_invoice'
   | 'record_payment'
+  | 'record_bulk_payment'
   | 'delete_payment'
   | 'adjust_inventory'
   | 'transfer_inventory'
@@ -464,6 +465,13 @@ export async function flushOfflineOutbox(opts: {
           if (resolvedTarget && !resolvedTarget.includes('_off_') && op.payload) {
             if (authMode === 'mobile') await apiClient.recordInvoicePayment(resolvedTarget, op.payload);
             else await supabaseClient.recordInvoicePayment(resolvedTarget, op.payload);
+          }
+          break;
+        }
+        case 'record_bulk_payment': {
+          if (resolvedTarget && !resolvedTarget.includes('_off_') && op.payload) {
+            if (authMode === 'mobile') await apiClient.recordBulkClientPayment(resolvedTarget, op.payload);
+            else await supabaseClient.recordBulkClientPayment(resolvedTarget, op.payload);
           }
           break;
         }

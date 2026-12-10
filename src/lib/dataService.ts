@@ -205,6 +205,17 @@ export interface InvoicePaymentInput {
   note?: string;
 }
 
+export interface BulkClientPaymentInput extends InvoicePaymentInput {
+  currency?: CurrencyCode;
+}
+
+export interface BulkClientPaymentResult {
+  receiptNumber: string;
+  totalAmount: number;
+  invoices: InvoiceRecord[];
+  payments: InvoicePaymentRecord[];
+}
+
 export interface InvoiceInput {
   invoiceNumber: string;
   docType: DocumentType;
@@ -948,14 +959,36 @@ export class ApiClient {
     );
   }
 
-  async deleteInvoicePayment(invoiceId: string, paymentId: string): Promise<InvoiceRecord> {
-    const res = await this.request<{ invoice: InvoiceRecord }>(
+  async recordBulkClientPayment(
+    clientId: string,
+    input: BulkClientPaymentInput
+  ): Promise<BulkClientPaymentResult> {
+    return this.request<BulkClientPaymentResult>(
+      `/api/clients/${encodeURIComponent(clientId)}/payments/bulk`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }
+    );
+  }
+
+  async deleteInvoicePayment(
+    invoiceId: string,
+    paymentId: string
+  ): Promise<{ invoice: InvoiceRecord; updatedInvoices: InvoiceRecord[] }> {
+    const res = await this.request<{ invoice: InvoiceRecord; updatedInvoices?: InvoiceRecord[] }>(
       `/api/invoices/${encodeURIComponent(invoiceId)}/payments/${encodeURIComponent(paymentId)}`,
       {
         method: 'DELETE',
       }
     );
-    return res.invoice;
+    return {
+      invoice: res.invoice,
+      updatedInvoices:
+        Array.isArray(res.updatedInvoices) && res.updatedInvoices.length > 0
+          ? res.updatedInvoices
+          : [res.invoice],
+    };
   }
 
   async updateInvoiceTemplate(id: string, templateId: TemplateId) {
@@ -3223,47 +3256,260 @@ export class SupabaseClient {
     return { invoice, payment };
   }
 
-  async deleteInvoicePayment(invoiceId: string, paymentId: string): Promise<InvoiceRecord> {
+  async recordBulkClientPayment(
+    clientId: string,
+    input: BulkClientPaymentInput
+  ): Promise<BulkClientPaymentResult> {
+    const uid = this.targetOwnerId;
+    const actorUid = this.uid;
+    const creatorName = clampString(this.userDisplayName || '', 120);
     const nowIso = new Date().toISOString();
-    const { data: inv, error: fetchErr } = await supabase
+
+    const amount = roundMoney(clampNumber(input.amount, 0, 10_000_000_000));
+    if (amount <= 0) throw new Error('Payment amount must be greater than zero.');
+
+    const { data: invRows, error: fetchErr } = await supabase
       .from('invoices')
-      .select('id, total_amount, status')
-      .eq('id', invoiceId)
-      .single();
-    if (fetchErr) handleSupabaseError(fetchErr, OperationType.GET, `invoices/${invoiceId}`);
+      .select('id, client_id, invoice_number, issue_date, created_at, currency, total_amount, paid_amount, status')
+      .eq('user_id', uid)
+      .eq('client_id', clientId)
+      .neq('status', 'draft');
+    if (fetchErr) handleSupabaseError(fetchErr, OperationType.LIST, 'invoices');
 
-    const { error: delErr } = await supabase
-      .from('invoice_payments')
-      .delete()
-      .eq('id', paymentId)
-      .eq('invoice_id', invoiceId);
-    if (delErr) handleSupabaseError(delErr, OperationType.DELETE, `invoice_payments/${paymentId}`);
+    const sortedRows = (invRows || []).slice().sort((a: any, b: any) => {
+      const byIssue = String(a.issue_date || '').localeCompare(String(b.issue_date || ''));
+      if (byIssue !== 0) return byIssue;
+      const byCreated = String(a.created_at || '').localeCompare(String(b.created_at || ''));
+      if (byCreated !== 0) return byCreated;
+      return String(a.invoice_number || '').localeCompare(String(b.invoice_number || ''));
+    });
 
-    const { data: payRows } = await supabase
-      .from('invoice_payments')
-      .select('amount')
-      .eq('invoice_id', invoiceId);
-    const totalAmount = Math.max(0, roundMoney(Number(inv.total_amount || 0)));
-    const nextPaid = Math.min(
-      totalAmount,
-      roundMoney((payRows || []).reduce((acc: number, p: any) => acc + Number(p.amount || 0), 0))
+    if (sortedRows.length === 0) {
+      throw new Error('No open due invoices found for this customer.');
+    }
+
+    const targetCurrency = (input.currency || sortedRows[0].currency || 'BDT').toUpperCase();
+    const currencyMatched = sortedRows.filter(
+      (r: any) => String(r.currency || 'BDT').toUpperCase() === targetCurrency
     );
-    const nextStatus: InvoiceStatus =
-      inv.status === 'draft'
-        ? 'draft'
-        : nextPaid >= totalAmount && totalAmount > 0
-          ? 'paid'
-          : nextPaid > 0
-            ? 'partial'
-            : 'unpaid';
+    const matchedIds = currencyMatched.map((r: any) => r.id);
+    if (matchedIds.length === 0) {
+      throw new Error('No open due invoices found for this customer in this currency.');
+    }
 
-    const { error: updErr } = await supabase
-      .from('invoices')
-      .update({ paid_amount: nextPaid, status: nextStatus, updated_at: nowIso })
-      .eq('id', invoiceId);
-    if (updErr) handleSupabaseError(updErr, OperationType.UPDATE, `invoices/${invoiceId}`);
+    const { data: allPayRows, error: payFetchErr } = await supabase
+      .from('invoice_payments')
+      .select('invoice_id, amount')
+      .in('invoice_id', matchedIds);
+    if (payFetchErr) handleSupabaseError(payFetchErr, OperationType.LIST, 'invoice_payments');
 
-    return this.fetchSingleSupabaseInvoice(invoiceId);
+    const paySumByInvoice = new Map<string, { sum: number; count: number }>();
+    for (const row of allPayRows || []) {
+      const prev = paySumByInvoice.get(row.invoice_id) || { sum: 0, count: 0 };
+      prev.sum = roundMoney(prev.sum + Number(row.amount || 0));
+      prev.count += 1;
+      paySumByInvoice.set(row.invoice_id, prev);
+    }
+
+    const openCandidates: Array<{
+      inv: any;
+      totalAmount: number;
+      currentPaid: number;
+      remaining: number;
+    }> = [];
+
+    for (const inv of currencyMatched) {
+      const totalAmount = Math.max(0, roundMoney(Number(inv.total_amount || 0)));
+      const payStat = paySumByInvoice.get(inv.id);
+      const currentPaid =
+        payStat && payStat.count > 0
+          ? payStat.sum
+          : Math.min(totalAmount, Math.max(0, roundMoney(Number(inv.paid_amount || 0))));
+      const remaining = Math.max(0, roundMoney(totalAmount - currentPaid));
+      if (remaining > 0) {
+        openCandidates.push({ inv, totalAmount, currentPaid, remaining });
+      }
+    }
+
+    const totalRemainingDue = roundMoney(
+      openCandidates.reduce((sum, item) => sum + item.remaining, 0)
+    );
+    if (totalRemainingDue <= 0) {
+      throw new Error('All open invoices for this customer are already fully paid.');
+    }
+    if (amount > totalRemainingDue + 0.01) {
+      throw new Error('Payment amount exceeds total remaining due across open invoices.');
+    }
+
+    const receiptNumber = generateClientReceiptNumber();
+    const method = VALID_INVOICE_PAYMENT_METHODS.has(input.method) ? input.method : 'cash';
+    const paymentDate = clampString(input.paymentDate, 20) || nowIso.slice(0, 10);
+    const reference = clampString(input.reference || '', 120);
+    const note = clampString(input.note || '', 500);
+
+    let leftToAllocate = Math.min(totalRemainingDue, amount);
+    const insertRows: any[] = [];
+    const invoiceUpdates: Array<{ id: string; paid_amount: number; status: InvoiceStatus }> = [];
+    const createdPayments: InvoicePaymentRecord[] = [];
+    let totalAllocated = 0;
+
+    for (const item of openCandidates) {
+      if (leftToAllocate <= 0.001) break;
+      const alloc = roundMoney(Math.min(item.remaining, leftToAllocate));
+      if (alloc <= 0) continue;
+
+      const payId = createClientSideId('pay');
+      const nextPaid = Math.min(item.totalAmount, roundMoney(item.currentPaid + alloc));
+      const nextStatus: InvoiceStatus =
+        nextPaid >= item.totalAmount && item.totalAmount > 0 ? 'paid' : 'partial';
+
+      insertRows.push({
+        id: payId,
+        user_id: uid,
+        invoice_id: item.inv.id,
+        client_id: item.inv.client_id || clientId,
+        receipt_number: receiptNumber,
+        amount: alloc,
+        payment_date: paymentDate,
+        method,
+        reference,
+        note,
+        created_by_uid: actorUid,
+        created_by_name: creatorName,
+        created_at: nowIso,
+      });
+
+      invoiceUpdates.push({ id: item.inv.id, paid_amount: nextPaid, status: nextStatus });
+      createdPayments.push({
+        id: payId,
+        invoiceId: item.inv.id,
+        receiptNumber,
+        amount: alloc,
+        paymentDate,
+        method,
+        reference,
+        note,
+        createdByUserId: actorUid,
+        createdByName: creatorName,
+        createdAt: nowIso,
+      });
+
+      totalAllocated = roundMoney(totalAllocated + alloc);
+      leftToAllocate = roundMoney(leftToAllocate - alloc);
+    }
+
+    const { error: insErr } = await supabase.from('invoice_payments').insert(insertRows);
+    if (insErr) handleSupabaseError(insErr, OperationType.CREATE, 'invoice_payments');
+
+    await Promise.all(
+      invoiceUpdates.map(async (upd) => {
+        const { error: updErr } = await supabase
+          .from('invoices')
+          .update({ paid_amount: upd.paid_amount, status: upd.status, updated_at: nowIso })
+          .eq('id', upd.id);
+        if (updErr) handleSupabaseError(updErr, OperationType.UPDATE, `invoices/${upd.id}`);
+      })
+    );
+
+    const updatedInvoices = await Promise.all(
+      invoiceUpdates.map((upd) => this.fetchSingleSupabaseInvoice(upd.id))
+    );
+
+    return {
+      receiptNumber,
+      totalAmount: totalAllocated,
+      invoices: updatedInvoices,
+      payments: createdPayments,
+    };
+  }
+
+  async deleteInvoicePayment(
+    invoiceId: string,
+    paymentId: string
+  ): Promise<{ invoice: InvoiceRecord; updatedInvoices: InvoiceRecord[] }> {
+    const uid = this.targetOwnerId;
+    const nowIso = new Date().toISOString();
+
+    const { data: targetPay } = await supabase
+      .from('invoice_payments')
+      .select('id, invoice_id, client_id, receipt_number')
+      .eq('id', paymentId)
+      .eq('invoice_id', invoiceId)
+      .maybeSingle();
+
+    const affectedInvoiceIds = new Set<string>([invoiceId]);
+    let deleteSharedReceipt = false;
+
+    if (targetPay?.receipt_number && targetPay?.client_id) {
+      const { data: siblings } = await supabase
+        .from('invoice_payments')
+        .select('id, invoice_id')
+        .eq('user_id', uid)
+        .eq('client_id', targetPay.client_id)
+        .eq('receipt_number', targetPay.receipt_number);
+      if (siblings && siblings.length > 1) {
+        deleteSharedReceipt = true;
+        for (const sib of siblings) {
+          if (sib.invoice_id) affectedInvoiceIds.add(sib.invoice_id);
+        }
+      }
+    }
+
+    if (deleteSharedReceipt && targetPay?.receipt_number && targetPay?.client_id) {
+      const { error: delErr } = await supabase
+        .from('invoice_payments')
+        .delete()
+        .eq('user_id', uid)
+        .eq('client_id', targetPay.client_id)
+        .eq('receipt_number', targetPay.receipt_number);
+      if (delErr) handleSupabaseError(delErr, OperationType.DELETE, `invoice_payments/${paymentId}`);
+    } else {
+      const { error: delErr } = await supabase
+        .from('invoice_payments')
+        .delete()
+        .eq('id', paymentId)
+        .eq('invoice_id', invoiceId);
+      if (delErr) handleSupabaseError(delErr, OperationType.DELETE, `invoice_payments/${paymentId}`);
+    }
+
+    const updatedInvoices: InvoiceRecord[] = [];
+    for (const invId of affectedInvoiceIds) {
+      const { data: inv, error: fetchErr } = await supabase
+        .from('invoices')
+        .select('id, total_amount, status')
+        .eq('id', invId)
+        .single();
+      if (fetchErr) handleSupabaseError(fetchErr, OperationType.GET, `invoices/${invId}`);
+
+      const { data: payRows } = await supabase
+        .from('invoice_payments')
+        .select('amount')
+        .eq('invoice_id', invId);
+      const totalAmount = Math.max(0, roundMoney(Number(inv.total_amount || 0)));
+      const nextPaid = Math.min(
+        totalAmount,
+        roundMoney((payRows || []).reduce((acc: number, p: any) => acc + Number(p.amount || 0), 0))
+      );
+      const nextStatus: InvoiceStatus =
+        inv.status === 'draft'
+          ? 'draft'
+          : nextPaid >= totalAmount && totalAmount > 0
+            ? 'paid'
+            : nextPaid > 0
+              ? 'partial'
+              : 'unpaid';
+
+      const { error: updErr } = await supabase
+        .from('invoices')
+        .update({ paid_amount: nextPaid, status: nextStatus, updated_at: nowIso })
+        .eq('id', invId);
+      if (updErr) handleSupabaseError(updErr, OperationType.UPDATE, `invoices/${invId}`);
+
+      updatedInvoices.push(await this.fetchSingleSupabaseInvoice(invId));
+    }
+
+    const primaryInvoice = updatedInvoices.find((inv) => inv.id === invoiceId) || updatedInvoices[0];
+    return { invoice: primaryInvoice, updatedInvoices };
   }
 
   async updateInvoiceTemplate(id: string, templateId: TemplateId) {

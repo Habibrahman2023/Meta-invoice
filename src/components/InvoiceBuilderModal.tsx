@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Eye,
@@ -30,7 +30,7 @@ import {
 import { InvoiceInput } from '../lib/dataService';
 import { InvoiceSheet, TEMPLATE_OPTIONS } from './InvoiceTemplates';
 import { useLanguage } from '../lib/i18n';
-import { PrettySelect } from './PrettySelect';
+import { getClientDotClass, PrettySelect } from './PrettySelect';
 
 interface InvoiceBuilderModalProps {
   open: boolean;
@@ -96,16 +96,29 @@ export function InvoiceBuilderModal({
   ]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [clientFieldError, setClientFieldError] = useState(false);
   const [mobileTab, setMobileTab] = useState<'form' | 'preview'>('form');
   const [expandedDescRows, setExpandedDescRows] = useState<Set<number>>(() => new Set());
+  const prevClientIdsRef = useRef<Set<string>>(new Set());
+  const wasOpenRef = useRef(false);
 
   const hasExistingPaymentReceipts = Boolean(
     editingInvoice?.payments && editingInvoice.payments.length > 0
   );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+    prevClientIdsRef.current = new Set(clients.map((c) => c.id));
+    if (!justOpened && !editingInvoice) {
+      return;
+    }
     setError('');
+    setClientFieldError(false);
     setMobileTab('form');
     setExpandedDescRows(new Set());
     if (typeof window !== 'undefined') {
@@ -136,7 +149,7 @@ export function InvoiceBuilderModal({
       setDocType(initialDocType);
       setInvoiceNumber(`${prefix}${nextNum}`);
       setProfileId(profiles[0]?.id || '');
-      setClientId(clients[0]?.id || '');
+      setClientId('');
       setIssueDate(todayIso());
       setDueDate(plusDaysIso(15));
       setCurrency(defaultCurrency);
@@ -152,8 +165,6 @@ export function InvoiceBuilderModal({
     open,
     editingInvoice,
     initialDocType,
-    profiles,
-    clients,
     defaultCurrency,
     defaultTemplate,
     invoicePrefix,
@@ -168,10 +179,15 @@ export function InvoiceBuilderModal({
   }, [open, profileId, profiles]);
 
   useEffect(() => {
-    if (open && !clientId && clients[0]) {
-      setClientId(clients[0].id);
+    if (!open) return;
+    const prevIds = prevClientIdsRef.current;
+    const newlyAdded = clients.find((c) => !prevIds.has(c.id));
+    prevClientIdsRef.current = new Set(clients.map((c) => c.id));
+    if (newlyAdded) {
+      setClientId(newlyAdded.id);
+      setClientFieldError(false);
     }
-  }, [open, clientId, clients]);
+  }, [open, clients]);
 
   const totals = useMemo(() => {
     const subtotal = lineItems.reduce((sum, li) => {
@@ -363,10 +379,15 @@ export function InvoiceBuilderModal({
     }
     const chosenClient = clients.find((c) => c.id === clientId);
     if (!chosenClient) {
-      setError('Please select or create a Client first.');
+      setClientFieldError(true);
+      setError(t('builder.errSelectClient'));
       setMobileTab('form');
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
       return;
     }
+    setClientFieldError(false);
     const validLines = lineItems
       .filter((li) => li.name.trim().length > 0)
       .map((li) => ({
@@ -715,19 +736,34 @@ export function InvoiceBuilderModal({
                 </div>
                 <PrettySelect
                   value={clientId}
-                  onChange={setClientId}
+                  onChange={(next) => {
+                    setClientId(next);
+                    if (next) {
+                      setClientFieldError(false);
+                      setError('');
+                    }
+                  }}
                   ariaLabel={t('builder.client')}
-                  placeholder={t('builder.noClients')}
+                  placeholder={clients.length > 0 ? t('builder.selectCustomer') : t('builder.noClients')}
                   showTriggerDot
-                  triggerClassName="w-full px-3 py-2 rounded-xl bg-white hover:border-violet-300 border border-violet-200/80 dark:border-violet-500/25 focus:border-violet-500 text-xs sm:text-sm text-slate-900"
+                  searchable={clients.length > 0}
+                  searchPlaceholder={t('builder.searchClientPlaceholder')}
+                  emptySearchText={t('builder.noMatchingClient')}
+                  triggerClassName={`w-full px-3 py-2 rounded-xl bg-white text-xs sm:text-sm text-slate-900 border ${
+                    clientFieldError
+                      ? 'border-red-500 ring-2 ring-red-500/20'
+                      : 'hover:border-violet-300 border-violet-200/80 dark:border-violet-500/25 focus:border-violet-500'
+                  }`}
                   options={
                     clients.length > 0
                       ? clients.map((c) => ({
                           value: c.id,
                           label: c.name,
-                          dotClass: 'bg-violet-400',
+                          sublabel: c.phoneNumber || undefined,
+                          searchText: [c.name, c.phoneNumber, c.email].filter(Boolean).join(' '),
+                          dotClass: getClientDotClass(c.id || c.name),
                         }))
-                      : [{ value: '', label: t('builder.noClients'), dotClass: 'bg-[#E5E7EB]' }]
+                      : []
                   }
                 />
               </div>
