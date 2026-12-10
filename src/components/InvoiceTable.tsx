@@ -140,6 +140,71 @@ export const InvoiceTable = React.memo(function InvoiceTable({
     };
   };
 
+  const formatCompactQty = (qty: number): string => {
+    const rounded = Math.round(qty * 1000) / 1000;
+    return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+  };
+
+  const computeInvoiceQtyCostSummary = (inv: InvoiceRecord) => {
+    const lineItems = inv.lineItems || [];
+    if (lineItems.length === 0) return null;
+
+    const invMovMap = movementCostByInvoiceItem.get(inv.id);
+    const totalQtyByResolvedItemId = new Map<string, number>();
+    for (const li of lineItems) {
+      const qty = Math.max(0, Number(li.quantity || 0));
+      if (qty <= 0) continue;
+      const matched =
+        (li.itemId ? itemsCostLookup.byId.get(li.itemId) : undefined) ||
+        itemsCostLookup.byName.get((li.name || '').trim().toLowerCase());
+      const resolvedItemId = li.itemId || matched?.id;
+      if (resolvedItemId) {
+        totalQtyByResolvedItemId.set(
+          resolvedItemId,
+          (totalQtyByResolvedItemId.get(resolvedItemId) || 0) + qty
+        );
+      }
+    }
+
+    const qtyParts: string[] = [];
+    const costRateParts: string[] = [];
+    const seenCostRates = new Set<string>();
+
+    for (const li of lineItems) {
+      const qty = Math.max(0, Number(li.quantity || 0));
+      if (qty <= 0) continue;
+      const matched =
+        (li.itemId ? itemsCostLookup.byId.get(li.itemId) : undefined) ||
+        itemsCostLookup.byName.get((li.name || '').trim().toLowerCase());
+      const resolvedItemId = li.itemId || matched?.id;
+      const unitLabel = (matched?.unitLabel || '').trim() || 'Unit';
+      qtyParts.push(`${formatCompactQty(qty)} ${unitLabel}`);
+
+      let unitCost = 0;
+      const movCost = resolvedItemId && invMovMap ? invMovMap.get(resolvedItemId) : undefined;
+      const itemTotalQty = resolvedItemId ? totalQtyByResolvedItemId.get(resolvedItemId) || qty : qty;
+      if (movCost !== undefined && itemTotalQty > 0) {
+        unitCost = roundCurrency(movCost / itemTotalQty);
+      } else if (matched && (matched.trackStock || Number(matched.costPrice || 0) > 0)) {
+        unitCost = roundCurrency(Number(matched.costPrice || 0));
+      }
+
+      if (unitCost > 0) {
+        const rateStr = `${formatMoney(unitCost, inv.currency)}/${unitLabel}`;
+        if (!seenCostRates.has(rateStr)) {
+          seenCostRates.add(rateStr);
+          costRateParts.push(rateStr);
+        }
+      }
+    }
+
+    if (qtyParts.length === 0) return null;
+    return {
+      qtyText: qtyParts.join(', '),
+      costRateText: costRateParts.length > 0 ? `(${costRateParts.join(', ')})` : '',
+    };
+  };
+
   const allVisibleIds = invoices.map((i) => i.id);
   const allSelected =
     allVisibleIds.length > 0 && allVisibleIds.every((id) => selectedIds.includes(id));
@@ -202,6 +267,7 @@ export const InvoiceTable = React.memo(function InvoiceTable({
           const paid = getInvoicePaidAmount(inv);
           const due = getInvoiceBalanceDue(inv);
           const profitSummary = computeInvoiceProfitSummary(inv);
+          const qtyCostSummary = computeInvoiceQtyCostSummary(inv);
           const effectiveStatus = getEffectiveInvoiceStatus(inv);
           const statusLabel =
             effectiveStatus === 'paid'
@@ -344,6 +410,21 @@ export const InvoiceTable = React.memo(function InvoiceTable({
                       </div>
                     </div>
                   )}
+                  {qtyCostSummary && (
+                    <div
+                      className="text-[10.5px] leading-[13px] tabular-nums max-w-[160px]"
+                      title={[qtyCostSummary.qtyText, qtyCostSummary.costRateText].filter(Boolean).join(' ')}
+                    >
+                      <div className="font-semibold font-mono text-slate-700 truncate">
+                        {qtyCostSummary.qtyText}
+                      </div>
+                      {qtyCostSummary.costRateText && (
+                        <div className="font-medium font-mono text-slate-500 truncate">
+                          {qtyCostSummary.costRateText}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5 flex-wrap justify-end">
@@ -460,6 +541,9 @@ export const InvoiceTable = React.memo(function InvoiceTable({
               <th className="py-3 px-1.5 xl:py-3.5 xl:px-2 2xl:px-2.5 whitespace-nowrap">
                 {t('invoices.colProfitLoss')}
               </th>
+              <th className="py-3 px-1.5 xl:py-3.5 xl:px-2 2xl:px-2.5 whitespace-nowrap">
+                {t('invoices.colQtyCost')}
+              </th>
               <th className="py-3 pl-1.5 pr-3 xl:py-3.5 xl:pl-2 xl:pr-4 rounded-r-full text-right whitespace-nowrap">
                 {t('common.actions')}
               </th>
@@ -475,6 +559,7 @@ export const InvoiceTable = React.memo(function InvoiceTable({
               const paid = getInvoicePaidAmount(inv);
               const due = getInvoiceBalanceDue(inv);
               const profitSummary = computeInvoiceProfitSummary(inv);
+              const qtyCostSummary = computeInvoiceQtyCostSummary(inv);
               const effectiveStatus = getEffectiveInvoiceStatus(inv);
               const statusLabel =
                 effectiveStatus === 'paid'
@@ -626,6 +711,31 @@ export const InvoiceTable = React.memo(function InvoiceTable({
                             {formatMoney(profitSummary.cogs, inv.currency)}
                           </span>
                         </div>
+                      </div>
+                    ) : (
+                      <span className="text-slate-400 font-normal">—</span>
+                    )}
+                  </td>
+                  <td
+                    className="py-2.5 xl:py-3 px-1.5 xl:px-2 2xl:px-2.5 whitespace-nowrap tabular-nums max-w-[140px] xl:max-w-[175px]"
+                    title={
+                      qtyCostSummary
+                        ? [qtyCostSummary.qtyText, qtyCostSummary.costRateText]
+                            .filter(Boolean)
+                            .join(' ')
+                        : undefined
+                    }
+                  >
+                    {qtyCostSummary ? (
+                      <div className="text-[10.5px] leading-[13px] tabular-nums">
+                        <div className="font-semibold font-mono text-slate-800 truncate">
+                          {qtyCostSummary.qtyText}
+                        </div>
+                        {qtyCostSummary.costRateText && (
+                          <div className="font-medium font-mono text-slate-500 truncate">
+                            {qtyCostSummary.costRateText}
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <span className="text-slate-400 font-normal">—</span>
